@@ -1,6 +1,6 @@
 # DX1 II Helper
 
-致敬华硕 **G-Helper** 极简硬件控台交互理念、采用 **瓷白底 × 樱花粉重点色** 清透视觉设计的 **Topping DX1 II** Windows 系统托盘轻量化控制软件。
+极简硬件控台交互理念、采用 **瓷白底 × 樱花粉重点色** 清透视觉设计的 **Topping DX1 II** Windows 系统托盘轻量化控制软件。
 
 直接通过 Windows 原生 HID API（`setupapi.dll` / `hid.dll` / `kernel32.dll`）与硬件通信，**零第三方驱动依赖、无需打开浏览器、低内存与极低后台占用**，开机静默驻留托盘，点击即用。
 

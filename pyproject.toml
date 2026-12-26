@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dx1ii-helper"
+version = "0.1.0"
+description = "G-Helper style lightweight system tray controller for Topping DX1 II DAC/Amp"
+requires-python = ">=3.13"
+dependencies = [
+    "PySide6>=6.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pyinstaller>=6.0.0",
+]
+
+[project.gui-scripts]
+dx1ii-helper = "dx1ii_helper.app:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["dx1ii_helper*"]

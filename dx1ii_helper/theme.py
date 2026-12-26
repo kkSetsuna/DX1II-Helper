@@ -1,0 +1,857 @@
+"""G-Helper 风格白底粉重点色亮色主题配色、强调色管理、用户配置持久化与 Win11 DWM 辅助。"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict
+
+from PySide6.QtGui import QColor, QFont, QFontDatabase
+from PySide6.QtWidgets import QWidget
+
+
+# 亮色瓷白 × 樱粉调色板（高通透浅色 G-Helper 硬件控台）
+COLORS: Dict[str, str] = {
+    "bg_window": "#FAF8FB",
+    "bg_card": "#FFFFFF",
+    "bg_card_alt": "#F5EFF7",
+    "bg_control": "#F4EEF5",
+    "bg_hover": "#ECE1EE",
+    "bg_pressed": "#E3D3E7",
+    "bg_disabled": "#F6F3F7",
+    "border_window": "#E5DAE8",
+    "border_card": "#ECE2EE",
+    "border_control": "#E1D5E4",
+    "text_primary": "#1F1A24",
+    "text_secondary": "#6B6072",
+    "text_muted": "#92869C",
+    "text_disabled": "#BBB1C4",
+    "success": "#16A34A",
+    "success_soft": "#ECFDF5",
+    "success_border": "#86EFAC",
+    "success_text": "#15803D",
+    "warning": "#D97706",
+    "warning_soft": "#FFFBEB",
+    "warning_border": "#FCD34D",
+    "warning_text": "#B45309",
+    "danger": "#E11D48",
+    "danger_hover": "#BE123C",
+    "danger_soft": "#FFF1F2",
+    "danger_border": "#FDA4AF",
+    "danger_text": "#BE123C",
+}
+
+
+@dataclass(frozen=True)
+class AccentPreset:
+    """强调色预设定义（专为白底亮色 UI 调校高对比度）。"""
+
+    key: str
+    name: str
+    primary: str
+    hover: str
+    pressed: str
+    soft: str
+    soft_hover: str
+    border: str
+    on_accent: str
+    text_on_soft: str
+
+    def qcolor(self) -> QColor:
+        return QColor(self.primary)
+
+
+ACCENTS: Dict[str, AccentPreset] = {
+    "sakura_pink": AccentPreset(
+        key="sakura_pink",
+        name="樱花粉",
+        primary="#F05292",
+        hover="#E1397E",
+        pressed="#CC286B",
+        soft="#FCE7F3",
+        soft_hover="#FBCFE8",
+        border="#F472B6",
+        on_accent="#FFFFFF",
+        text_on_soft="#BE185D",
+    ),
+    "peach_pink": AccentPreset(
+        key="peach_pink",
+        name="蜜桃粉",
+        primary="#FB7185",
+        hover="#F43F5E",
+        pressed="#E11D48",
+        soft="#FFE4E6",
+        soft_hover="#FECDD3",
+        border="#FDA4AF",
+        on_accent="#FFFFFF",
+        text_on_soft="#BE123C",
+    ),
+    "rose_violet": AccentPreset(
+        key="rose_violet",
+        name="蔷薇紫粉",
+        primary="#C026D3",
+        hover="#A21CAF",
+        pressed="#86198F",
+        soft="#FAE8FF",
+        soft_hover="#F5D0FE",
+        border="#E879F9",
+        on_accent="#FFFFFF",
+        text_on_soft="#86198F",
+    ),
+    "sky_blue": AccentPreset(
+        key="sky_blue",
+        name="晴空蓝",
+        primary="#2596EB",
+        hover="#1A84D6",
+        pressed="#146EB8",
+        soft="#E0F2FE",
+        soft_hover="#BAE6FD",
+        border="#60B9F7",
+        on_accent="#FFFFFF",
+        text_on_soft="#0369A1",
+    ),
+}
+
+DEFAULT_ACCENT = "sakura_pink"
+
+# 旧暗色版本强调色键自动迁移映射（确保老用户打开即切换为白底樱花粉）
+_LEGACY_ACCENT_MAP: Dict[str, str] = {
+    "rog_red": "sakura_pink",
+    "topping_cyan": "sakura_pink",
+    "aurora_blue": "sakura_pink",
+    "ice_silver": "sakura_pink",
+}
+
+
+def get_accent(accent_key: str) -> AccentPreset:
+    """获取强调色对象，旧键或未知键自动回落到默认樱花粉。"""
+    mapped = _LEGACY_ACCENT_MAP.get(accent_key, accent_key)
+    return ACCENTS.get(mapped, ACCENTS[DEFAULT_ACCENT])
+
+
+@dataclass
+class AppSettings:
+    """持久化用户界面偏好设置。"""
+
+    accent: str = DEFAULT_ACCENT
+    pinned: bool = False
+    vu_collapsed: bool = False
+    vu_muted: bool = False
+
+
+def get_config_path() -> Path:
+    """获取配置文件路径（%APPDATA%\\DX1II-Helper\\config.json）。"""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        base = Path(appdata) / "DX1II-Helper"
+    else:
+        base = Path.home() / ".dx1ii-helper"
+    return base / "config.json"
+
+
+def load_settings() -> AppSettings:
+    """从本地 JSON 读取用户偏好设置（自动将旧暗色强调色迁移至樱花粉）。"""
+    path = get_config_path()
+    if not path.exists():
+        return AppSettings()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw_accent = str(raw.get("accent", DEFAULT_ACCENT))
+        accent = _LEGACY_ACCENT_MAP.get(raw_accent, raw_accent)
+        if accent not in ACCENTS:
+            accent = DEFAULT_ACCENT
+        settings = AppSettings(
+            accent=accent,
+            pinned=bool(raw.get("pinned", False)),
+            vu_collapsed=bool(raw.get("vu_collapsed", False)),
+            vu_muted=bool(raw.get("vu_muted", False)),
+        )
+        if raw_accent != accent:
+            save_settings(settings)
+        return settings
+    except Exception:
+        return AppSettings()
+
+
+def save_settings(settings: AppSettings) -> None:
+    """将用户偏好设置写入本地 JSON。"""
+    path = get_config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(asdict(settings), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def get_app_font(point_size: int = 9, bold: bool = False) -> QFont:
+    """获取适配中文与 Win11 视觉的主界面字体。"""
+    available = set(QFontDatabase.families())
+    for family in (
+        "Segoe UI Variable Text",
+        "Microsoft YaHei UI",
+        "Segoe UI",
+        "Microsoft YaHei",
+    ):
+        if family in available:
+            font = QFont(family, point_size)
+            font.setBold(bold)
+            return font
+    font = QFont("Microsoft YaHei UI", point_size)
+    font.setBold(bold)
+    return font
+
+
+def get_mono_font(point_size: int = 10, bold: bool = False) -> QFont:
+    """获取用于音量、平衡与版本号读数的等宽字体。"""
+    available = set(QFontDatabase.families())
+    for family in ("Cascadia Mono", "JetBrains Mono", "Consolas", "Courier New"):
+        if family in available:
+            font = QFont(family, point_size)
+            font.setBold(bold)
+            return font
+    font = QFont("Consolas", point_size)
+    font.setBold(bold)
+    return font
+
+
+def apply_win11_rounded_corners(widget: QWidget, prefer_small: bool = False) -> None:
+    """在 Windows 11 上启用 DWM 原生圆角并关闭暗色窗口标记以契合白底亮色风。"""
+    if sys.platform != "win32":
+        return
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        dwm_corner_attr = 33  # DWMWA_WINDOW_CORNER_PREFERENCE
+        preference = ctypes.c_int(3 if prefer_small else 2)  # 2=ROUND, 3=ROUNDSMALL
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            ctypes.c_uint(dwm_corner_attr),
+            ctypes.byref(preference),
+            ctypes.sizeof(preference),
+        )
+        dark_mode_attr = 20  # DWMWA_USE_IMMERSIVE_DARK_MODE = 0 (Light)
+        dark_val = ctypes.c_int(0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            ctypes.c_uint(dark_mode_attr),
+            ctypes.byref(dark_val),
+            ctypes.sizeof(dark_val),
+        )
+    except Exception:
+        pass
+
+
+def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
+    """构建完整的白底粉重点色 G-Helper 风格 Qt 样式表。"""
+    acc = get_accent(accent_key)
+    c = COLORS
+    return f"""
+    QWidget {{
+        color: {c["text_primary"]};
+        font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+        font-size: 12px;
+        selection-background-color: {acc.primary};
+        selection-color: {acc.on_accent};
+    }}
+
+    QLabel {{
+        background: transparent;
+        border: none;
+    }}
+
+    QLabel[role="title"] {{
+        font-size: 12.5px;
+        font-weight: 700;
+        letter-spacing: 0.3px;
+        color: {c["text_primary"]};
+    }}
+
+    QLabel[role="section"] {{
+        font-size: 11px;
+        font-weight: 600;
+        color: {c["text_secondary"]};
+        letter-spacing: 0.3px;
+    }}
+
+    QLabel[role="muted"] {{
+        font-size: 11px;
+        color: {c["text_muted"]};
+    }}
+
+    QLabel[role="secondary"] {{
+        font-size: 11.5px;
+        color: {c["text_secondary"]};
+    }}
+
+    QLabel[role="mono"] {{
+        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-weight: 600;
+        color: {c["text_primary"]};
+    }}
+
+    QLabel[role="mono"]:disabled {{
+        color: {c["text_disabled"]};
+    }}
+
+    QLabel[role="volume"] {{
+        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-size: 17px;
+        font-weight: 700;
+        color: {c["text_primary"]};
+    }}
+
+    QLabel[role="volume"]:disabled {{
+        color: {c["text_disabled"]};
+    }}
+
+    QLabel[role="volumeMuted"] {{
+        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-size: 17px;
+        font-weight: 700;
+        color: {c["danger"]};
+    }}
+
+    QLabel[role="badge"] {{
+        background-color: {c["bg_control"]};
+        border: 1px solid {c["border_control"]};
+        border-radius: 5px;
+        padding: 1px 5px;
+        font-size: 10px;
+        font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
+        color: {c["text_secondary"]};
+    }}
+
+    QLabel[role="badgeAccent"] {{
+        background-color: {acc.soft};
+        border: 1px solid {acc.border};
+        border-radius: 5px;
+        padding: 1px 5px;
+        font-size: 10px;
+        font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
+        font-weight: 600;
+        color: {acc.text_on_soft};
+    }}
+
+    QLabel[role="badgeOk"] {{
+        background-color: {c["success_soft"]};
+        border: 1px solid {c["success_border"]};
+        border-radius: 5px;
+        padding: 1px 5px;
+        font-size: 10px;
+        font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
+        font-weight: 600;
+        color: {c["success_text"]};
+    }}
+
+    QFrame[card="true"] {{
+        background-color: {c["bg_card"]};
+        border: 1px solid {c["border_card"]};
+        border-radius: 10px;
+    }}
+
+    QFrame[subcard="true"] {{
+        background-color: {c["bg_card_alt"]};
+        border: 1px solid {c["border_card"]};
+        border-radius: 8px;
+    }}
+
+    QFrame[divider="true"] {{
+        background-color: {c["border_card"]};
+        border: none;
+        max-height: 1px;
+        min-height: 1px;
+    }}
+
+    /* 通用按钮 */
+    QPushButton {{
+        background-color: {c["bg_control"]};
+        border: 1px solid {c["border_control"]};
+        border-radius: 7px;
+        color: {c["text_primary"]};
+        padding: 5px 10px;
+        font-size: 12px;
+        font-weight: 500;
+    }}
+
+    QPushButton:hover {{
+        background-color: {c["bg_hover"]};
+        border-color: #D5C4DA;
+    }}
+
+    QPushButton:pressed {{
+        background-color: {c["bg_pressed"]};
+    }}
+
+    QPushButton:disabled {{
+        background-color: {c["bg_disabled"]};
+        border-color: #EFE8F1;
+        color: {c["text_disabled"]};
+    }}
+
+    /* 亮色樱粉胶囊切换按钮（轮廓选中态：浅粉底 + 粉框 + 深粉字） */
+    QPushButton[role="pill"] {{
+        background-color: {c["bg_control"]};
+        border: 1px solid {c["border_control"]};
+        border-radius: 7px;
+        padding: 5px 8px;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: {c["text_secondary"]};
+    }}
+
+    QPushButton[role="pill"]:hover {{
+        background-color: {c["bg_hover"]};
+        color: {c["text_primary"]};
+        border-color: #D5C3DA;
+    }}
+
+    QPushButton[role="pill"]:checked {{
+        background-color: {acc.soft};
+        border: 1px solid {acc.primary};
+        color: {acc.text_on_soft};
+        font-weight: 600;
+    }}
+
+    QPushButton[role="pill"]:checked:hover {{
+        background-color: {acc.soft_hover};
+    }}
+
+    QPushButton[role="pill"]:disabled {{
+        background-color: {c["bg_disabled"]};
+        border-color: #EFE8F1;
+        color: {c["text_disabled"]};
+    }}
+
+    /* 实心强调胶囊（粉底白字） */
+    QPushButton[role="pillSolid"] {{
+        background-color: {c["bg_control"]};
+        border: 1px solid {c["border_control"]};
+        border-radius: 7px;
+        padding: 5px 8px;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: {c["text_secondary"]};
+    }}
+
+    QPushButton[role="pillSolid"]:hover {{
+        background-color: {c["bg_hover"]};
+        color: {c["text_primary"]};
+    }}
+
+    QPushButton[role="pillSolid"]:checked {{
+        background-color: {acc.primary};
+        border: 1px solid {acc.primary};
+        color: {acc.on_accent};
+        font-weight: 600;
+    }}
+
+    QPushButton[role="pillSolid"]:checked:hover {{
+        background-color: {acc.hover};
+        border-color: {acc.hover};
+    }}
+
+    QPushButton[role="pillSolid"]:disabled {{
+        background-color: {c["bg_disabled"]};
+        border-color: #EFE8F1;
+        color: {c["text_disabled"]};
+    }}
+
+    /* 分段容器与分段项 */
+    QFrame[segmented="true"] {{
+        background-color: {c["bg_card_alt"]};
+        border: 1px solid {c["border_card"]};
+        border-radius: 8px;
+    }}
+
+    QPushButton[role="segment"] {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: {c["text_secondary"]};
+    }}
+
+    QPushButton[role="segment"]:hover {{
+        background-color: rgba(31, 26, 36, 0.05);
+        color: {c["text_primary"]};
+    }}
+
+    QPushButton[role="segment"]:checked {{
+        background-color: {acc.primary};
+        border: 1px solid {acc.primary};
+        color: {acc.on_accent};
+        font-weight: 600;
+    }}
+
+    QPushButton[role="segment"]:checked:hover {{
+        background-color: {acc.hover};
+    }}
+
+    QPushButton[role="segment"]:disabled {{
+        color: {c["text_disabled"]};
+        background-color: transparent;
+        border-color: transparent;
+    }}
+
+    /* 紧凑图标按钮（顶栏） */
+    QPushButton[role="icon"] {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 0px;
+        color: {c["text_secondary"]};
+        font-size: 13px;
+    }}
+
+    QPushButton[role="icon"]:hover {{
+        background-color: {c["bg_hover"]};
+        color: {c["text_primary"]};
+    }}
+
+    QPushButton[role="icon"]:pressed {{
+        background-color: {c["bg_pressed"]};
+    }}
+
+    QPushButton[role="icon"]:checked {{
+        background-color: {acc.soft};
+        border: 1px solid {acc.border};
+        color: {acc.primary};
+    }}
+
+    QPushButton[role="icon"]:disabled {{
+        color: {c["text_disabled"]};
+        background-color: transparent;
+    }}
+
+    /* 带框微型按钮（+/- 音量、保存磁盘、重连） */
+    QPushButton[role="mini"] {{
+        background-color: {c["bg_control"]};
+        border: 1px solid {c["border_control"]};
+        border-radius: 6px;
+        padding: 2px 6px;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: {c["text_primary"]};
+    }}
+
+    QPushButton[role="mini"]:hover {{
+        background-color: {c["bg_hover"]};
+        border-color: #D5C3DA;
+    }}
+
+    QPushButton[role="mini"]:pressed {{
+        background-color: {c["bg_pressed"]};
+    }}
+
+    QPushButton[role="mini"]:checked {{
+        background-color: {acc.soft};
+        border-color: {acc.primary};
+        color: {acc.text_on_soft};
+    }}
+
+    QPushButton[role="mini"]:disabled {{
+        background-color: {c["bg_disabled"]};
+        border-color: #EFE8F1;
+        color: {c["text_disabled"]};
+    }}
+
+    /* 静音激活玫红钮 */
+    QPushButton[role="mute"] {{
+        background-color: {c["bg_control"]};
+        border: 1px solid {c["border_control"]};
+        border-radius: 6px;
+        padding: 2px 6px;
+        font-size: 12px;
+        color: {c["text_secondary"]};
+    }}
+
+    QPushButton[role="mute"]:hover {{
+        background-color: {c["bg_hover"]};
+        color: {c["text_primary"]};
+    }}
+
+    QPushButton[role="mute"]:checked {{
+        background-color: {c["danger_soft"]};
+        border: 1px solid {c["danger"]};
+        color: {c["danger_text"]};
+    }}
+
+    QPushButton[role="mute"]:disabled {{
+        background-color: {c["bg_disabled"]};
+        border-color: #EFE8F1;
+        color: {c["text_disabled"]};
+    }}
+
+    /* 主强调动作按钮（粉底白字） */
+    QPushButton[role="accent"] {{
+        background-color: {acc.primary};
+        border: 1px solid {acc.primary};
+        border-radius: 8px;
+        padding: 7px 14px;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: {acc.on_accent};
+    }}
+
+    QPushButton[role="accent"]:hover {{
+        background-color: {acc.hover};
+        border-color: {acc.hover};
+    }}
+
+    QPushButton[role="accent"]:pressed {{
+        background-color: {acc.pressed};
+    }}
+
+    /* 危险按钮（白底浅玫红 + 深玫红字，hover 实红白字） */
+    QPushButton[role="danger"] {{
+        background-color: {c["danger_soft"]};
+        border: 1px solid {c["danger"]};
+        border-radius: 7px;
+        padding: 6px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        color: {c["danger_text"]};
+    }}
+
+    QPushButton[role="danger"]:hover {{
+        background-color: {c["danger"]};
+        color: #FFFFFF;
+    }}
+
+    QPushButton[role="danger"]:pressed {{
+        background-color: {c["danger_hover"]};
+        color: #FFFFFF;
+    }}
+
+    /* 幽灵按钮（Extra、取消） */
+    QPushButton[role="ghost"] {{
+        background-color: {c["bg_card"]};
+        border: 1px solid {c["border_control"]};
+        border-radius: 7px;
+        padding: 5px 10px;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: {c["text_primary"]};
+    }}
+
+    QPushButton[role="ghost"]:hover {{
+        background-color: {c["bg_hover"]};
+        border-color: #D5C3DA;
+    }}
+
+    QPushButton[role="ghost"]:checked {{
+        background-color: {acc.soft};
+        border: 1px solid {acc.primary};
+        color: {acc.text_on_soft};
+        font-weight: 600;
+    }}
+
+    /* 复选框 */
+    QCheckBox {{
+        spacing: 6px;
+        color: {c["text_secondary"]};
+        font-size: 11.5px;
+        background: transparent;
+    }}
+
+    QCheckBox:hover {{
+        color: {c["text_primary"]};
+    }}
+
+    QCheckBox:disabled {{
+        color: {c["text_disabled"]};
+    }}
+
+    QCheckBox::indicator {{
+        width: 15px;
+        height: 15px;
+        border-radius: 4px;
+        border: 1px solid #CFC2D4;
+        background-color: #FFFFFF;
+    }}
+
+    QCheckBox::indicator:hover {{
+        border-color: {acc.primary};
+    }}
+
+    QCheckBox::indicator:checked {{
+        background-color: {acc.primary};
+        border-color: {acc.primary};
+    }}
+
+    QCheckBox::indicator:disabled {{
+        background-color: {c["bg_disabled"]};
+        border-color: #E7DFEA;
+    }}
+
+    /* 下拉框（白底粉重点色） */
+    QComboBox {{
+        background-color: #FFFFFF;
+        border: 1px solid {c["border_control"]};
+        border-radius: 7px;
+        padding: 4px 26px 4px 10px;
+        color: {c["text_primary"]};
+        font-size: 11.5px;
+        min-height: 20px;
+    }}
+
+    QComboBox:hover {{
+        background-color: #FDFBFD;
+        border-color: {acc.border};
+    }}
+
+    QComboBox:on {{
+        border-color: {acc.primary};
+    }}
+
+    QComboBox:disabled {{
+        background-color: {c["bg_disabled"]};
+        border-color: #EFE8F1;
+        color: {c["text_disabled"]};
+    }}
+
+    QComboBox::drop-down {{
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
+        width: 22px;
+        border: none;
+        background: transparent;
+    }}
+
+    QComboBox::down-arrow {{
+        width: 8px;
+        height: 8px;
+        image: none;
+        border-left: 4px solid transparent;
+        border-right: 4px solid transparent;
+        border-top: 5px solid {c["text_secondary"]};
+        margin-right: 6px;
+    }}
+
+    QComboBox QAbstractItemView {{
+        background-color: #FFFFFF;
+        border: 1px solid {c["border_control"]};
+        border-radius: 7px;
+        padding: 3px;
+        color: {c["text_primary"]};
+        outline: none;
+        selection-background-color: {acc.soft};
+        selection-color: {acc.text_on_soft};
+    }}
+
+    QComboBox QAbstractItemView::item {{
+        padding: 5px 8px;
+        border-radius: 5px;
+        min-height: 20px;
+        color: {c["text_primary"]};
+    }}
+
+    QComboBox QAbstractItemView::item:hover {{
+        background-color: {c["bg_control"]};
+    }}
+
+    QComboBox QAbstractItemView::item:selected {{
+        background-color: {acc.soft};
+        color: {acc.text_on_soft};
+    }}
+
+    /* 滚动区域与极简亮色滚动条 */
+    QScrollArea {{
+        background: transparent;
+        border: none;
+    }}
+
+    QScrollArea > QWidget > QWidget {{
+        background: transparent;
+    }}
+
+    QScrollBar:vertical {{
+        background: transparent;
+        width: 6px;
+        margin: 2px 0px;
+    }}
+
+    QScrollBar::handle:vertical {{
+        background: #D8CADC;
+        border-radius: 3px;
+        min-height: 24px;
+    }}
+
+    QScrollBar::handle:vertical:hover {{
+        background: {acc.border};
+    }}
+
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+        background: transparent;
+        height: 0px;
+    }}
+
+    QScrollBar:horizontal {{
+        height: 0px;
+    }}
+
+    /* 托盘/上下文菜单（纯净白底 + 粉重点色高亮） */
+    QMenu {{
+        background-color: #FFFFFF;
+        border: 1px solid {c["border_control"]};
+        padding: 5px;
+        color: {c["text_primary"]};
+        font-size: 12px;
+    }}
+
+    QMenu::item {{
+        padding: 6px 22px 6px 12px;
+        border-radius: 5px;
+        margin: 1px 0px;
+        color: {c["text_primary"]};
+    }}
+
+    QMenu::item:selected {{
+        background-color: {acc.soft};
+        color: {acc.text_on_soft};
+    }}
+
+    QMenu::item:disabled {{
+        color: {c["text_muted"]};
+        background-color: transparent;
+    }}
+
+    QMenu::separator {{
+        height: 1px;
+        background: {c["border_card"]};
+        margin: 4px 8px;
+    }}
+
+    QMenu::indicator {{
+        width: 12px;
+        height: 12px;
+        margin-left: 4px;
+    }}
+
+    /* 悬浮提示 */
+    QToolTip {{
+        background-color: #FFFFFF;
+        color: {c["text_primary"]};
+        border: 1px solid {acc.border};
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 11px;
+    }}
+
+    /* 对话框 */
+    QDialog {{
+        background-color: {c["bg_window"]};
+        color: {c["text_primary"]};
+    }}
+    """

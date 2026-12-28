@@ -1,0 +1,147 @@
+name: Build & Release Topping-Helper (macOS & Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Setup Python & dependencies
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+      - name: Build macOS App & DMG
+        run: |
+          chmod +x build_mac.sh
+          ./build_mac.sh --dmg
+          dist/Topping-Helper.app/Contents/MacOS/Topping-Helper --version
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Topping-Helper-macOS-${{ matrix.arch }}
+          path: dist/Topping-Helper-*.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Setup Python & dependencies
+        shell: pwsh
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+
+      - name: Run unit tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .venv\Scripts\python.exe -m unittest discover -s tests -v
+
+      - name: Build Windows EXE
+        shell: pwsh
+        run: .\build_exe.ps1
+
+      - name: Prepare versioned Windows artifact
+        shell: pwsh
+        run: |
+          $ver = (& .venv\Scripts\python.exe -c "import topping_helper; print(topping_helper.__version__)").Trim()
+          Copy-Item "dist\Topping-Helper.exe" "dist\Topping-Helper-$ver-Windows-x64.exe"
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Topping-Helper-Windows-x64
+          path: dist/Topping-Helper-*-Windows-x64.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat <<'EOF' > /tmp/release_notes.md
+          ## Topping-Helper ${TAG} (macOS & Windows 双平台同步更新)
+
+          从 **DX1II-Helper** 正式演进并更名为 **Topping-Helper**，同步支持 **macOS (Apple Silicon / Intel)** 与 **Windows (x64)**，并扩展至 5 款共享 16 字节 HID 协议的拓品桌面设备。
+
+          ### 主要更新
+          - **macOS 原生支持**：零第三方 C 库依赖，直调原生 `IOKit / CoreFoundation` 非独占 HID 通道，顶部菜单栏悬浮控台（`LSUIElement=True`）与免管理员 `LaunchAgent` 开机自启。
+          - **Windows 同步升级至 v2.0.0**：保留原生 Win32 Overlapped HID、Win11 DWM 圆角与任务栏托盘交互，首次启动自动迁移旧版 `DX1II-Helper` 主题偏好配置。
+          - **多机型自适应协议引擎**：
+            - **TOPPING DX1 II**（Next v2 + Legacy，macOS / Windows 双端真机实测）
+            - **TOPPING DX5 II / DX5 II 2000**（45/52 帧快照、7 路输出、Crossfeed、PEQ、实时 VU，官方 WebHID + 社区实机工具双源验证）
+            - **TOPPING E50 II / DX9 Discrete / D900**（基于官方 WebHID 协议实现，欢迎机主测试反馈）
+          - **内置真实 16 字节线协议模拟器**：无硬件时可通过离线「模拟预览」菜单或 `--demo dx5ii` 等参数预览任意支持机型。
+
+          ### 安装包说明
+          - `Topping-Helper-*-macOS-arm64.dmg`：适用于 Apple Silicon (M1/M2/M3/M4) Mac
+          - `Topping-Helper-*-macOS-x86_64.dmg`：适用于 Intel Mac
+          - `Topping-Helper-*-Windows-x64.exe`：适用于 Windows 10 / 11 (64 位) 免安装单文件版
+          - `SHA256SUMS.txt`：各安装包 SHA-256 校验值
+          EOF
+          sed -i "s/\${TAG}/${TAG}/g" /tmp/release_notes.md
+
+          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --repo "${{ github.repository }}" --clobber
+            gh release edit "${TAG}" --repo "${{ github.repository }}" --title "Topping-Helper ${TAG}" --notes-file /tmp/release_notes.md
+          else
+            gh release create "${TAG}" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "Topping-Helper ${TAG}" \
+              --notes-file /tmp/release_notes.md
+          fi

@@ -1,17 +1,17 @@
 ﻿<#
 .SYNOPSIS
-    将 DX1 II Helper 打包为无控制台黑框的独立 Windows 可执行文件 (DX1II-Helper.exe)。
+    将 Topping-Helper v2.0.0 打包为无控制台黑框的独立 Windows 可执行文件 (Topping-Helper.exe)。
 
 .DESCRIPTION
-    使用项目内置 .venv 中的 PyInstaller 打包 main.py，自动生成高 DPI 多尺寸 DAC 图标
-    (build\dx1ii_helper.ico)，剔除未使用的 PySide6 大型模块以减小体积，最终产出位于
-    dist\DX1II-Helper.exe（或使用 -OneDir 生成目录版）。
+    使用项目内置 .venv 中的 PyInstaller 打包 main.py，自动生成高 DPI 8 尺寸矢量 DAC 图标
+    (build\topping_helper.ico) 与 Windows 文件版本元数据 (2.0.0.0)，剔除未使用的 PySide6
+    大型模块以减小体积，最终产出位于 dist\Topping-Helper.exe（或使用 -OneDir 生成目录版）。
 
 .PARAMETER OneDir
     改为目录模式 (--onedir) 打包，适合追求极致启动速度的场景；默认单文件模式 (--onefile)。
 
 .PARAMETER KillRunning
-    若目标 DX1II-Helper.exe 正在运行，打包前自动结束该进程以解除文件占用。
+    若目标 Topping-Helper.exe 正在运行，打包前自动结束该进程以解除文件占用。
 
 .EXAMPLE
     .\build_exe.ps1
@@ -35,8 +35,9 @@ $PyInstallerExe = Join-Path $ProjectRoot ".venv\Scripts\pyinstaller.exe"
 $EntryScript = Join-Path $ProjectRoot "main.py"
 $BuildDir = Join-Path $ProjectRoot "build"
 $DistDir = Join-Path $ProjectRoot "dist"
-$IconPath = Join-Path $BuildDir "dx1ii_helper.ico"
-$AppName = "DX1II-Helper"
+$IconPath = Join-Path $BuildDir "topping_helper.ico"
+$VersionFile = Join-Path $BuildDir "win_version_info.txt"
+$AppName = "Topping-Helper"
 
 if (-not (Test-Path $PythonExe)) {
     throw "未找到虚拟环境 Python：$PythonExe。请先在项目根目录使用 uv 创建 .venv 并安装依赖。"
@@ -48,11 +49,15 @@ if (-not (Test-Path $EntryScript)) {
     throw "未找到程序入口脚本：$EntryScript。"
 }
 
-# 检查是否已有 DX1II-Helper 进程正在运行，避免写入 dist\DX1II-Helper.exe 失败
+$AppVersion = (& $PythonExe -c "import topping_helper; print(topping_helper.__version__)").Trim()
+if (-not $AppVersion) {
+    $AppVersion = "2.0.0"
+}
+
 $running = @(Get-Process -Name $AppName -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) {
     if ($KillRunning) {
-        Write-Host "[1/4] 正在结束运行中的 $AppName 进程..." -ForegroundColor Yellow
+        Write-Host "[0/5] 正在结束运行中的 $AppName 进程..." -ForegroundColor Yellow
         $running | Stop-Process -Force
         Start-Sleep -Milliseconds 400
     } else {
@@ -62,7 +67,7 @@ if ($running.Count -gt 0) {
 
 New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
 
-Write-Host "[1/4] 正在生成白底粉重点色高 DPI 8 尺寸矢量应用图标 ($IconPath)..." -ForegroundColor Cyan
+Write-Host "[1/5] 正在生成白底粉重点色高 DPI 8 尺寸矢量应用图标 ($IconPath)..." -ForegroundColor Cyan
 $IconGenScript = @'
 import math
 import os
@@ -76,7 +81,7 @@ sys.path.insert(0, sys.argv[2])
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPixmap
 
-from dx1ii_helper.theme import DEFAULT_ACCENT, get_accent
+from topping_helper.theme import DEFAULT_ACCENT, get_accent
 
 out_path = Path(sys.argv[1])
 app = QGuiApplication(sys.argv[:1])
@@ -91,12 +96,10 @@ def render_vector_pixmap(size: int) -> QPixmap:
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.scale(float(size) / 32.0, float(size) / 32.0)
 
-    # 纯白圆角底板 + 细腻粉灰描边（浅色/深色桌面与任务栏均清晰锐利）
     p.setPen(QPen(QColor("#E2C6D8"), 1.5))
     p.setBrush(QColor("#FFFFFF"))
     p.drawRoundedRect(QRectF(1.4, 1.4, 29.2, 29.2), 7.6, 7.6)
 
-    # 270° 浅粉底槽 + 樱花粉高亮音量弧
     arc_rect = QRectF(5.5, 5.7, 21.0, 21.0)
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.setPen(QPen(QColor("#F7DFEC"), 2.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
@@ -106,7 +109,6 @@ def render_vector_pixmap(size: int) -> QPixmap:
     p.setPen(QPen(QColor(acc.primary), 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
     p.drawArc(arc_rect, (225 - span) * 16, span * 16)
 
-    # 中心瓷白粉边旋钮 + 樱花粉指针
     cx, cy = 16.0, 16.2
     p.setPen(QPen(QColor(acc.border), 1.4))
     p.setBrush(QColor("#FFF7FB"))
@@ -136,7 +138,6 @@ for sz in sizes:
         raise RuntimeError(f"Failed to encode {sz}x{sz} icon PNG")
     png_blobs.append((sz, bytes(buf.data())))
 
-# 构造标准 Windows Vista+ PNG-in-ICO 容器
 header = struct.pack("<HHH", 0, 1, len(png_blobs))
 offset = 6 + 16 * len(png_blobs)
 entries = bytearray()
@@ -163,9 +164,47 @@ try {
     Remove-Item -Path $IconGenFile -ErrorAction SilentlyContinue
 }
 
-Write-Host "[2/4] 正在准备 PyInstaller 打包参数..." -ForegroundColor Cyan
+Write-Host "[2/5] 正在生成 Windows 文件版本资源 ($AppName v$AppVersion)..." -ForegroundColor Cyan
+$VerParts = $AppVersion.Split(".")
+$Maj = [int]($VerParts[0])
+$Min = if ($VerParts.Count -gt 1) { [int]($VerParts[1]) } else { 0 }
+$Pat = if ($VerParts.Count -gt 2) { [int]($VerParts[2]) } else { 0 }
+$VersionContent = @"
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=($Maj, $Min, $Pat, 0),
+    prodvers=($Maj, $Min, $Pat, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '040904B0',
+        [
+          StringStruct('CompanyName', 'Topping-Helper'),
+          StringStruct('FileDescription', 'Topping-Helper Multi-Device Desktop Controller'),
+          StringStruct('FileVersion', '$AppVersion'),
+          StringStruct('InternalName', '$AppName'),
+          StringStruct('LegalCopyright', 'Copyright (c) 2026 kkSetsuna & Topping-Helper Contributors (MIT)'),
+          StringStruct('OriginalFilename', '$AppName.exe'),
+          StringStruct('ProductName', '$AppName'),
+          StringStruct('ProductVersion', '$AppVersion')
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"@
+Set-Content -Path $VersionFile -Value $VersionContent -Encoding UTF8
 
-# 本项目仅使用 PySide6.QtCore / QtGui / QtWidgets / QtNetwork，剔除未用大模块以减重
+Write-Host "[3/5] 正在准备 PyInstaller 打包参数..." -ForegroundColor Cyan
+
 $ExcludedModules = @(
     "PySide6.Qt3DAnimation",
     "PySide6.Qt3DCore",
@@ -229,15 +268,23 @@ $PyArgs = @(
     "--windowed",
     "--name", $AppName,
     "--icon", $IconPath,
+    "--version-file", $VersionFile,
     "--distpath", $DistDir,
-    "--workpath", (Join-Path $BuildDir "pyinstaller"),
+    "--workpath", (Join-Path $BuildDir "pyinstaller_win"),
     "--specpath", $BuildDir,
-    "--hidden-import", "dx1ii_helper.hid_transport",
-    "--hidden-import", "dx1ii_helper.protocol",
-    "--hidden-import", "dx1ii_helper.device_state",
-    "--hidden-import", "dx1ii_helper.controller",
-    "--hidden-import", "dx1ii_helper.constants",
-    "--hidden-import", "dx1ii_helper.extra_window"
+    "--hidden-import", "topping_helper.hid_transport",
+    "--hidden-import", "topping_helper.protocol",
+    "--hidden-import", "topping_helper.device_state",
+    "--hidden-import", "topping_helper.controller",
+    "--hidden-import", "topping_helper.constants",
+    "--hidden-import", "topping_helper.simulator",
+    "--hidden-import", "topping_helper.autostart",
+    "--hidden-import", "topping_helper.theme",
+    "--hidden-import", "topping_helper.widgets",
+    "--hidden-import", "topping_helper.main_window",
+    "--hidden-import", "topping_helper.extra_window",
+    "--hidden-import", "topping_helper.tray",
+    "--hidden-import", "topping_helper.app"
 )
 
 if ($OneDir) {
@@ -253,13 +300,13 @@ foreach ($mod in $ExcludedModules) {
 $PyArgs += $EntryScript
 
 $ModeText = if ($OneDir) { "目录模式" } else { "单文件无黑框模式" }
-Write-Host "[3/4] 正在执行 PyInstaller 构建 ($ModeText)..." -ForegroundColor Cyan
+Write-Host "[4/5] 正在执行 PyInstaller 构建 ($AppName v$AppVersion, $ModeText)..." -ForegroundColor Cyan
 & $PyInstallerExe @PyArgs
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller 打包失败 (exit=$LASTEXITCODE)"
 }
 
-Write-Host "[4/4] 正在校验构建产物..." -ForegroundColor Cyan
+Write-Host "[5/5] 正在校验构建产物..." -ForegroundColor Cyan
 if ($OneDir) {
     $OutputExe = Join-Path $DistDir "$AppName\$AppName.exe"
 } else {
@@ -275,7 +322,8 @@ $SizeMB = [math]::Round($Item.Length / 1MB, 2)
 $Hash = (Get-FileHash -Path $OutputExe -Algorithm SHA256).Hash
 
 Write-Host ""
-Write-Host "打包完成！" -ForegroundColor Green
+Write-Host "Windows 打包完成！" -ForegroundColor Green
 Write-Host "  可执行文件 : $($Item.FullName)"
+Write-Host "  版本号     : $AppVersion"
 Write-Host "  文件大小   : $SizeMB MB"
 Write-Host "  SHA-256    : $Hash"

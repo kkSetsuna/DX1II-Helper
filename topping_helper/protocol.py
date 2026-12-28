@@ -1,6 +1,12 @@
-"""Topping DX1 II HID 协议编解码、命令定义与多帧拼包器。
+"""Topping 多机型 16 字节 HID 协议编解码、命令定义与多帧拼包器。
 
-严格对齐官方 Topping Tune 前端协议（DX1 II Next v2 + 麦克风/VU 协议 + Legacy 回退）。
+统一支持共享 16 字节 Shifted-Frame 帧格式（SOF 0x22 0x33 / EOF 0x66 0x77 / Modbus CRC-16）的
+全部拓品桌面机型：
+- DX1 II (Next v2 0xC0 + 麦克风/VU + Legacy 兼容)
+- DX5 II / DX5 II 2000 (45/52 帧 getSettings + 实时 VU + PEQ + Crossfeed)
+- E50 II (49 帧 getSettings + 分段非均匀音量 + PEQ)
+- DX9 Discrete (56 帧 getSettings + 实时 VU + PEQ + Crossfeed)
+- D900 (51 帧 getSettings + -99..+8 dB 音量 + 实时 VU + PEQ + Crossfeed)
 """
 
 from __future__ import annotations
@@ -9,15 +15,16 @@ from dataclasses import dataclass
 from enum import IntEnum, IntFlag
 import math
 import time
-from typing import Any, Callable, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 
 # ---------------------------------------------------------------------------
-# 协议常量与枚举
+# 协议基础常量与帧类型枚举
 # ---------------------------------------------------------------------------
 
 TOPPING_VID = 0x152A  # 5418
-DX1II_PID = 0x8750    # 34640
+TOPPING_PID = 0x8750  # 34640
+DX1II_PID = TOPPING_PID
 DX1II_USAGE_PAGE = 0xFF00
 DX1II_USAGE = 0x0001
 DX1II_REPORT_LEN = 17  # 1 byte reportId (0x00) + 16 byte payload
@@ -28,7 +35,7 @@ VU_HEADER = b"VU"  # 0x56 0x55
 
 VOLUME_RAW_MIN = 0
 VOLUME_RAW_MAX = 990
-VOLUME_STEP_BOUNDARY_RAW = 890  # -10.0 dB，以下 1dB (raw 10)，以上 0.5dB (raw 5)
+VOLUME_STEP_BOUNDARY_RAW = 890  # -10.0 dB
 DEFAULT_ANALOG_VOLUME_RAW = 670  # -32 dB
 
 WEB_FEATURE_UNSUPPORTED = 64   # 0x40
@@ -56,7 +63,7 @@ VALID_MIC_VU_PROTOCOLS = frozenset({
 
 
 class Cmd(IntEnum):
-    """Topping DX1 II 协议命令字定义。"""
+    """Topping DX1 II 及通用协议命令字定义。"""
 
     # 通用 / 系统 / PEQ
     CONNECT_STATE = 0x1101           # 4353
@@ -67,7 +74,7 @@ class Cmd(IntEnum):
     DOWNLOAD_SINGLE_CONFIG = 0x110B  # 4363
     RENAME_CONFIG_INDEX = 0x110C     # 4364
     RENAME_CONFIG_NAME = 0x110D      # 4365
-    SWITCH_MCU_CONFIG = 0x110E       # 4366 (-1=OFF, 0..2=EQ1..3)
+    SWITCH_MCU_CONFIG = 0x110E       # 4366 (-1=OFF, 0..N=EQ1..N)
     SHUTDOWN_STATE = 0x1111          # 4369
     EQ_UI = 0x1112                   # 4370
     HEARTBEAT = 0x111A               # 4378
@@ -75,7 +82,7 @@ class Cmd(IntEnum):
     EQ_PREVIEW_STATE = 0x111C        # 4380
     VU_CAPABILITIES = 0x111E         # 4382 (CRC)
     VU_SUBSCRIPTION = 0x111F         # 4383 (CRC)
-    VU_STATUS = 0x1120               # 4384 (CRC; 与 legacy agreementConfig 同号)
+    VU_STATUS = 0x1120               # 4384 (CRC; 同时用于 Gen2 agreementConfig)
 
     HARDWARE_VERSION = 0x1201        # 4609
     SOFTWARE_VERSION = 0x1202        # 4610
@@ -125,6 +132,67 @@ class Cmd(IntEnum):
     KNOB_EVENT = 0x8400              # 33792 (写 1=single, 2=double; 读能力掩码)
 
 
+class CmdGen2(IntEnum):
+    """Topping Gen2 系列（DX5 II / E50 II / DX9 Discrete / D900）共用 0x71xx 命令字。"""
+
+    POWER_ON = 0x7101                # 28929 (1=on, 0=standby)
+    VOLUME = 0x7102                  # 28930
+    MUTE = 0x7103                    # 28931 (0=unmuted, 1=muted)
+    INPUT_TYPE = 0x7104              # 28932
+    OUTPUT_TYPE = 0x7105             # 28933
+    AUDIO_BLUETOOTH = 0x7106         # 28934
+    BLUETOOTH_APTX = 0x7107          # 28935
+    REMOTE = 0x7108                  # 28936 (1=enabled, 0=disabled)
+    UAC_MODE = 0x7109                # 28937
+    SCREEN_BRIGHTNESS = 0x710A       # 28938
+    FACTORY_RESET = 0x710B           # 28939
+    GET_SETTINGS = 0x710C            # 28940 (多帧全量状态快照)
+    PCM_FILTER = 0x710D              # 28941
+    LINE_MODE = 0x710E               # 28942 (0=preamp, 1=dac)
+    GET_SAMPLING = 0x710F            # 28943
+    DISABLE_CONTROLLER = 0x7110      # 28944
+    CALL_C1 = 0x7111                 # 28945
+    CALL_C2 = 0x7112                 # 28946
+    HOME_PAGE = 0x7113               # 28947 (E50II 中为 bluetoothMode)
+    THEME = 0x7114                   # 28948
+    POWER_TRIGGER = 0x7115           # 28949
+    BALANCE = 0x7116                 # 28950 (DX5II/DX9D/D900 平衡; signed 0.1dB, ±95)
+    HEADPHONE_GAIN = 0x7117          # 28951 (DX5II/DX9D 增益; E50II/D900 输出电平 4V/5V)
+    MULTIFUNCTION_KEY = 0x7118       # 28952 (E50II 中为 balance)
+    LANGUAGE = 0x7119                # 28953 (E50II 中为 polarity)
+    INPUT_MODE = 0x711A              # 28954 (E50II 中为 dsdFilter)
+    INPUT_OPTION = 0x711B            # 28955 (E50II 中为 dimScreenTimeout)
+    OUTPUT_OPTION = 0x711C           # 28956 (E50II 中为 residentDisplay)
+    POLARITY = 0x711D                # 28957 (E50II 中为 autoPowerTimeout)
+    VOLUME_STEP = 0x711E             # 28958
+    VU_METER_LEVEL = 0x711F          # 28959
+    VU_MODE = 0x7120                 # 28960
+    VOLUME_MEMORY = 0x7121           # 28961
+    PEQ_MEMORY = 0x7122              # 28962
+    REMOTE_A_KEY = 0x7123            # 28963
+    REMOTE_B_KEY = 0x7124            # 28964
+    SPDIF_MODE = 0x7128              # 28968
+    CROSSFEED_TYPE = 0x712B          # 28971 (0=convolution, 1=simple, 2=off)
+    CROSSFEED_CONV = 0x712C          # 28972 (0=c1, 1=c2)
+    CROSSFEED_SIMPLE = 0x712D        # 28973 (0..3=s1..s4)
+    E50II_SAVE_C1 = 0x712E           # 28974 (E50 II)
+    E50II_SAVE_C2 = 0x712F           # 28975 (E50 II)
+    VU_DATA = 0x7130                 # 28976 (DX5II/DX9D/D900 实时 VU)
+    FFT_DATA = 0x7131                # 28977
+    PEQ_STATE = 0x7132               # 28978 (DX5II/DX9D/D900 PEQ 总开关)
+    USB_SERIAL = 0x7133              # 28979
+    HEARTBEAT = 0x7134               # 28980 (DX5II/DX9D/D900 心跳)
+    SAVE_C1 = 0x7135                 # 28981 (DX5II/DX9D/D900 保存 C1)
+    SAVE_C2 = 0x7136                 # 28982 (DX5II/DX9D/D900 保存 C2; E50II 心跳)
+    E50II_VU = 0x7137                # 28983 (E50II 实时 VU; DX5II peqPreviewState)
+    DIM_SCREEN_TIMEOUT = 0x713A      # 28986 (DX5II)
+    DIM_SCREEN_TYPE = 0x713B         # 28987 (DX5II)
+    TRIGGER_OUT = 0x713C             # 28988 (DX5II)
+    MULTIFUNCTION_DOUBLE_KEY = 0x713D  # 28989 (DX5II)
+    REMOTE_MUTE_MODE = 0x713E        # 28990 (DX5II)
+    D900_PEQ_INDEX = 0x7149          # 29001 (D900 PEQ 槽位 0..9)
+
+
 CRC_REQUIRED_CMDS = frozenset({
     Cmd.MIC_VOLUME,
     Cmd.MIC_MUTE,
@@ -138,14 +206,14 @@ CRC_REQUIRED_CMDS = frozenset({
 class OutputBit(IntFlag):
     """DX1 II Next 输出路由位掩码。"""
 
-    LO = 1   # 线路输出
-    HP = 2   # 耳机输出
-    OPT = 4  # 光纤输出
+    LO = 1
+    HP = 2
+    OPT = 4
     ALL = 7
 
 
 class OutputFrameIndex(IntEnum):
-    """0x810A (12 帧) 帧序号定义（1-based）。"""
+    """DX1 II 0x810A (12 帧) 帧序号定义（1-based）。"""
 
     PROTOCOL = 1
     STATE = 2
@@ -162,7 +230,7 @@ class OutputFrameIndex(IntEnum):
 
 
 class CycleFrameIndex(IntEnum):
-    """0x810D (7 帧) 帧序号定义（1-based）。"""
+    """DX1 II 0x810D (7 帧) 帧序号定义（1-based）。"""
 
     PROTOCOL = 1
     OUTPUT = 2
@@ -191,7 +259,6 @@ CYCLE_GROUP_FRAME_MAP = {
     "scene": CycleFrameIndex.SCENE,
 }
 
-# 支持 snake_case 和 camelCase 别名
 CYCLE_GROUP_ALIASES = {
     "output": "output",
     "fixed_output": "fixed_output",
@@ -204,18 +271,18 @@ CYCLE_GROUP_ALIASES = {
 }
 
 DEVICE_UI_STATES: Tuple[str, ...] = (
-    "boot",          # 0
-    "working",       # 1
-    "standby",       # 2
-    "config",        # 3
-    "save",          # 4
-    "factoryReset",  # 5
-    "error",         # 6
-    "version",       # 7
-    "eqFactory",     # 8
-    "irTest",        # 9
-    "irTestPower",   # 10
-    "screenOff",     # 11
+    "boot",
+    "working",
+    "standby",
+    "config",
+    "save",
+    "factoryReset",
+    "error",
+    "version",
+    "eqFactory",
+    "irTest",
+    "irTestPower",
+    "screenOff",
 )
 
 KNOB_ACTION_TO_CODE = {
@@ -240,22 +307,64 @@ KNOB_ACTION_TO_CODE = {
 CODE_TO_KNOB_ACTION = {v: k for k, v in KNOB_ACTION_TO_CODE.items()}
 
 AUTO_SCREEN_OFF_VALUES: Tuple[Union[int, str], ...] = (5, 10, 30, 60, "off")
-
 AUTO_STANDBY_TO_RAW = {1: 5, 5: 0, 10: 1, "off": 4}
 RAW_TO_AUTO_STANDBY: dict[int, Union[int, str]] = {5: 1, 0: 5, 1: 10, 4: "off"}
-
 REMOTE_ARROW_TO_RAW = {"input": 0, "mediaTrack": 1}
-RAW_TO_REMOTE_ARROW = {0: "input", 1: "mediaTrack"}
-
 REMOTE_MUTE_TO_RAW = {"mute": 0, "mediaPlayPause": 1, "adaptive": 2}
-RAW_TO_REMOTE_MUTE = {0: "mute", 1: "mediaPlayPause", 2: "adaptive"}
-
 PEQ_ROUTE_TO_CODE = {"analog": 0, "opt": 1, "both": 2}
 CODE_TO_PEQ_ROUTE = {0: "analog", 1: "opt", 2: "both"}
 
 VU_SAMPLE_RATES = (0, 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000)
 VU_VALID_FORMATS = frozenset({0, 1, 2, 3, 4, 5, 6, 7, 8, 15})
 VU_ACTIVE_FORMATS = frozenset({1, 2, 3, 4, 5, 6})
+
+# Gen2 采样率码表（DX5 II / DX9D / D900 / E50 II 通用）
+GEN2_SAMPLE_RATE_TABLE: Tuple[int, ...] = (
+    0,
+    44100,
+    48000,
+    88200,
+    96000,
+    176400,
+    192000,
+    352800,
+    384000,
+    705600,
+    768000,
+    2822400,
+    5644800,
+    11289600,
+    22579200,
+    45158400,
+    49152000,
+)
+
+# Gen2 枚举映射表
+DX5II_INPUT_CODES = ("usb", "opt", "coax", "bt")
+DX5II_OUTPUT_CODES = ("all", "hp_all", "line_all", "hp_single", "hp_balanced", "line_single", "line_balanced")
+DX5II_KNOB_CODES = (
+    "input_select", "output_select", "home_select", "brightness",
+    "screen_off", "mute", "peq_select", "power_trigger",
+    "pcm_filter", "headphone_gain", "peq_toggle", "crossfeed_type",
+    "crossfeed_config", "play_pause", "previous_track", "next_track",
+)
+DX5II_BT_MODE_CODES = ("off", "always", "input_only")
+E50II_BT_MODE_CODES = ("always", "input_only", "off")
+E50II_OUTPUT_CODES = ("rca", "trs", "both")
+FLAGSHIP_INPUT_CODES = ("usb", "opt1", "opt2", "coax1", "coax2", "aes", "iis", "bt")
+DX9D_OUTPUT_CODES = (
+    "all", "line_all", "pre_all", "hp_all",
+    "line_rca", "line_xlr", "pre_rca", "pre_xlr",
+    "hp_635", "hp_44", "hp_xlr4",
+)
+D900_OUTPUT_CODES = ("dac", "pre", "all")
+CROSSFEED_TYPE_CODES = ("convolution", "simple", "off")
+CROSSFEED_CONV_CODES = ("c1", "c2")
+CROSSFEED_SIMPLE_CODES = ("s1", "s2", "s3", "s4")
+POWER_TRIGGER_CODES = ("signal", "trigger12v", "off")
+HOME_PAGE_CODES = ("normal", "vu", "fft")
+DX5II_LINE_OUTPUT_IDS = frozenset({"line_all", "line_single", "line_balanced"})
+DX9D_LINE_OUTPUT_IDS = frozenset({"line_all", "line_rca", "line_xlr"})
 
 
 # ---------------------------------------------------------------------------
@@ -279,22 +388,22 @@ class HidFrame:
 class VuChannelReading:
     """单通道实时 VU 帧读数。"""
 
-    state: int        # 0=inactive, 1=active, 2=idle/muted, 3=unsupported
-    peak: int         # uint16 峰值 (0..65535)
-    db: float         # -60.0..0.0 dBFS
-    height: float     # 0.0..1.0 归一化高度
+    state: int
+    peak: int
+    db: float
+    height: float
     overload: bool
     muted: bool
 
 
 @dataclass(frozen=True)
 class VuFrame:
-    """解码后的 'VU' 实时 3 通道电平帧。"""
+    """解码后的 DX1 II 'VU' 实时 3 通道电平帧。"""
 
     sequence: int
     context: int
     subscribed: bool
-    source: str       # "analog" | "opt"
+    source: str
     playback_format: int
     mic_format: int
     channels: Tuple[VuChannelReading, VuChannelReading, VuChannelReading]
@@ -302,8 +411,6 @@ class VuFrame:
 
 @dataclass(frozen=True)
 class OutputSnapshotRestore:
-    """0x810A 帧 8..12 解析的 0dB 恢复快照。"""
-
     valid: bool
     output_mask: int
     volume_linked: bool
@@ -318,15 +425,13 @@ class OutputSnapshotRestore:
 
 @dataclass(frozen=True)
 class OutputStateData:
-    """0x810A 12 帧完整解析结果。"""
-
     protocol_version: int
     capabilities: int
     output_mask: int
     fixed_0db: bool
     volume_linked: bool
-    control_target: str   # "analog" | "opt"
-    peq_route: str        # "analog" | "opt" | "both"
+    control_target: str
+    peq_route: str
     hp_volume: int
     lo_volume: int
     lo_hp_volume: int
@@ -338,8 +443,6 @@ class OutputStateData:
 
 @dataclass(frozen=True)
 class CycleRangeData:
-    """0x810D 7 帧循环范围完整解析结果。"""
-
     protocol_version: int
     capabilities: int
     output: int
@@ -352,8 +455,6 @@ class CycleRangeData:
 
 @dataclass(frozen=True)
 class MicStateData:
-    """0x8112 4 帧硬件麦克风状态完整解析结果。"""
-
     version: int
     capabilities: int
     volume: int
@@ -374,12 +475,51 @@ class MicStateData:
 
 @dataclass(frozen=True)
 class PeqConfigInfo:
-    """0x1106 单组 74/78 字 PEQ 预设摘要（含名称与基础信息）。"""
-
     name: str
     filter_num: int
     enabled_l: bool
     enabled_r: bool
+
+
+@dataclass(frozen=True)
+class Gen2SettingsSnapshot:
+    """DX5 II / E50 II / DX9 Discrete / D900 通用全量状态快照（解码自 0x710C）。"""
+
+    family: str
+    powered: bool
+    volume_db: float
+    muted: bool
+    input_source: str
+    output_mode_id: str
+    high_gain: bool = False
+    output_level: str = "4V"
+    line_mode: str = "preamp"
+    pcm_filter: int = 0
+    balance_steps: int = 0            # -19..+19 (每步 0.5 dB)
+    brightness: int = 2               # 1..3 (或 4=自动)
+    auto_screen_off: Union[int, str] = "off"
+    auto_standby: Union[int, str] = "off"
+    display_mode: str = "volume"
+    remote_enabled: bool = True
+    polarity: str = "normal"
+    volume_step: str = "half_db"
+    power_trigger: str = "signal"
+    home_page: str = "normal"
+    bluetooth_mode: str = "always"
+    uac_mode: str = "uac2"
+    opt_input_mode: int = 0
+    crossfeed_type: str = "off"
+    crossfeed_conv: str = "c1"
+    crossfeed_simple: str = "s1"
+    knob_single_action: str = "input_select"
+    knob_double_action: str = "output_select"
+    peq_enabled: Optional[bool] = None
+    peq_slot: Optional[int] = None
+    sample_rate: Optional[int] = None
+    sample_format: Optional[str] = None
+    device_name: Optional[str] = None
+    software_version: Optional[str] = None
+    uac2_version: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -387,8 +527,17 @@ class PeqConfigInfo:
 # ---------------------------------------------------------------------------
 
 def _js_round(value: float) -> int:
-    """与 JavaScript Math.round 一致的半入（+0.5 向下取整）。"""
     return int(math.floor(value + 0.5))
+
+
+def _s32(val: int) -> int:
+    v = int(val) & 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _s16(lo: int, hi: int) -> int:
+    v = ((hi & 0xFF) << 8) | (lo & 0xFF)
+    return v - 0x10000 if v >= 0x8000 else v
 
 
 def crc16_modbus(data: bytes) -> int:
@@ -405,7 +554,6 @@ def crc16_modbus(data: bytes) -> int:
 
 
 def is_zero_frame(raw: bytes) -> bool:
-    """判断收到的 HID 报文字节是否全为零（DX1 II 空闲轮询帧）。"""
     if not raw:
         return True
     payload = raw[1:] if len(raw) == DX1II_REPORT_LEN else raw
@@ -420,11 +568,7 @@ def encode_shifted_frame(
     cur_frame: int = 1,
     include_crc: bool = False,
 ) -> bytes:
-    """编码 16 字节 shifted-frame 负载（无前导 Report ID）。
-
-    布局：
-    [0x22, 0x33, proto, total, cur, cmd_hi, cmd_lo, d3, d2, d1, d0, crc_hi, crc_lo, 0x66, 0x77, 0x00]
-    """
+    """编码 16 字节 shifted-frame 负载（无前导 Report ID）。"""
     u32 = int(data) & 0xFFFFFFFF
     body = bytes((
         protocol_type & 0xFF,
@@ -455,7 +599,7 @@ def encode_hid_report(
     cur_frame: int = 1,
     include_crc: Optional[bool] = None,
 ) -> bytes:
-    """编码 17 字节 Windows HID 输出报文（前导 Report ID 0x00 + 16 字节帧）。"""
+    """编码 17 字节标准 HID 输出报文（前导 Report ID 0x00 + 16 字节帧）。"""
     use_crc = (cmd in CRC_REQUIRED_CMDS) if include_crc is None else bool(include_crc)
     return b"\x00" + encode_shifted_frame(
         cmd=cmd,
@@ -467,8 +611,29 @@ def encode_hid_report(
     )
 
 
+def encode_gen2_report(
+    cmd: int,
+    data: int = 0,
+    protocol_type: int = ProtocolType.WRITE_NACK,
+    *,
+    family: str = "dx5ii",
+    total_frame_len: int = 1,
+    cur_frame: Optional[int] = None,
+) -> bytes:
+    """编码 DX5 II / E50 II / DX9D / D900 17 字节 HID 报文（自动填充 CRC-16 与 cur_frame）。"""
+    if cur_frame is None:
+        cur_frame = 1 if family == "e50ii" else 0
+    return encode_hid_report(
+        cmd=cmd,
+        data=data,
+        protocol_type=protocol_type,
+        total_frame_len=total_frame_len,
+        cur_frame=cur_frame,
+        include_crc=True,
+    )
+
+
 def vu_peak_to_db(peak: int) -> float:
-    """将 uint16 峰值 (0..65535) 转为 dBFS（-60.0..0.0）。"""
     if peak <= 0:
         return -60.0
     if peak >= 65535:
@@ -477,15 +642,22 @@ def vu_peak_to_db(peak: int) -> float:
 
 
 def vu_peak_to_height(peak: int) -> float:
-    """严格对齐模块 84917 函数 V(e)：峰值转 0..1 归一化电平高度。"""
     if peak <= 0:
         return 0.0
     db = 20.0 * math.log10(min(peak, 65535) / 65535.0)
     return max(0.0, min(1.0, (db + 60.0) / 60.0))
 
 
+def vu_db_to_height(db: float) -> float:
+    """将 -60..0 dBFS 转为 0..1 归一化电平条高度。"""
+    if not math.isfinite(db) or db <= -60.0:
+        return 0.0
+    if db >= 0.0:
+        return 1.0
+    return max(0.0, min(1.0, (db + 60.0) / 60.0))
+
+
 def decode_vu_frame(payload: bytes) -> Optional[VuFrame]:
-    """解码 16 字节 'VU' 实时 3 通道电平帧（含 Modbus CRC16 校验）。"""
     if len(payload) != 16:
         return None
     if payload[0] != 0x56 or payload[1] != 0x55 or payload[2] != 2:
@@ -548,11 +720,9 @@ def decode_frame(raw: bytes) -> Optional[Union[HidFrame, VuFrame]]:
     if len(payload) < 15 or not any(payload):
         return None
 
-    # 'VU' 实时帧
     if len(payload) == 16 and payload[0] == 0x56 and payload[1] == 0x55:
         return decode_vu_frame(payload)
 
-    # Shifted frame: [0x22, 0x33, proto, total, cur, cmd_hi, cmd_lo, d3, d2, d1, d0, crc_hi, crc_lo, 0x66, 0x77, (0x00)]
     if payload[0] == 0x22 and payload[1] == 0x33:
         if payload[13] != 0x66 or payload[14] != 0x77:
             return None
@@ -582,7 +752,6 @@ def decode_frame(raw: bytes) -> Optional[Union[HidFrame, VuFrame]]:
             crc_valid=crc_ok,
         )
 
-    # Unshifted full-frame: [reportId, 0x22, 0x33, proto, total, cur, cmd_hi, cmd_lo, d3..d0, crc_hi, crc_lo, 0x66, 0x77]
     if len(payload) >= 16 and payload[1] == 0x22 and payload[2] == 0x33:
         if payload[14] != 0x66 or payload[15] != 0x77:
             return None
@@ -612,11 +781,11 @@ def decode_frame(raw: bytes) -> Optional[Union[HidFrame, VuFrame]]:
 
 
 # ---------------------------------------------------------------------------
-# 音量编解码（严格遵循官方模块 34106）
+# 各机型音量编解码
 # ---------------------------------------------------------------------------
 
 def normalize_volume_raw(raw: Union[int, float]) -> int:
-    """将原始音量值量化到合法离散步进（0..890 步长 10，895..990 步长 5）。"""
+    """DX1 II: 0..890 步长 10，895..990 步长 5。"""
     if not isinstance(raw, (int, float)) or not math.isfinite(raw):
         return VOLUME_RAW_MIN
     clamped = max(VOLUME_RAW_MIN, min(VOLUME_RAW_MAX, _js_round(float(raw))))
@@ -628,12 +797,10 @@ def normalize_volume_raw(raw: Union[int, float]) -> int:
 
 
 def volume_raw_to_db(raw: Union[int, float]) -> float:
-    """将原始音量值 (0..990) 转换为 dB（-99.0..0.0）。"""
     return normalize_volume_raw(raw) / 10.0 - 99.0
 
 
 def volume_db_to_raw(db: float) -> int:
-    """将 dB（-99.0..0.0）转换为标准原始音量值 (0..990)。"""
     if not isinstance(db, (int, float)) or not math.isfinite(db):
         return VOLUME_RAW_MIN
     clamped = max(-99.0, min(0.0, float(db)))
@@ -643,7 +810,6 @@ def volume_db_to_raw(db: float) -> int:
 
 
 def format_volume_db(raw: Union[int, float], *, include_unit: bool = True) -> str:
-    """格式化音量文本。遵循模块 34106：-9.5..0 不含 0 显示 1 位小数，其余显示整数。"""
     db = volume_raw_to_db(raw)
     if db.is_integer() and not (-10.0 < db < 0.0):
         text = f"{int(db)}"
@@ -652,8 +818,17 @@ def format_volume_db(raw: Union[int, float], *, include_unit: bool = True) -> st
     return f"{text} dB" if include_unit else text
 
 
+def format_db_value(db: float, *, include_unit: bool = True) -> str:
+    """通用浮点 dB 格式化（支持负值、0 与 D900 正增益 +dB）。"""
+    val = round(float(db) * 2.0) / 2.0
+    if abs(val) < 0.05:
+        val = 0.0
+    prefix = "+" if val > 0 else ""
+    text = f"{prefix}{val:.1f}"
+    return f"{text} dB" if include_unit else text
+
+
 def step_volume_raw(raw: Union[int, float], delta_steps: int) -> int:
-    """按官方非均匀步进（<= -10dB 步进 1dB，> -10dB 步进 0.5dB）增减音量。"""
     cur = normalize_volume_raw(raw)
     steps = int(delta_steps)
     if steps == 0:
@@ -669,12 +844,97 @@ def step_volume_raw(raw: Union[int, float], delta_steps: int) -> int:
     return cur
 
 
+# DX5 II / DX9 Discrete: 衰减步进 (half_db: 0..198 -> 0..-99.0 dB; one_db: 0..99 -> 0..-99 dB)
+def dx5ii_volume_db_to_raw(db: float, volume_step: str = "half_db") -> int:
+    clamped = max(-99.0, min(0.0, round(float(db) * 2.0) / 2.0))
+    if volume_step == "one_db":
+        return max(0, min(99, _js_round(-clamped)))
+    return max(0, min(198, _js_round(-clamped * 2.0)))
+
+
+def dx5ii_volume_raw_to_db(raw: int, volume_step: str = "half_db") -> float:
+    if volume_step == "one_db":
+        v = max(0, min(99, int(raw)))
+        return -float(v)
+    v = max(0, min(198, int(raw)))
+    return -(v / 2.0)
+
+
+# E50 II: 分段非均匀音量 (0..100 -> 0..-50.0 dB by 0.5dB; 101..149 -> -51..-99 dB by 1.0dB)
+def e50ii_volume_db_to_raw(db: float) -> int:
+    clamped = max(-99.0, min(0.0, float(db)))
+    if clamped >= -50.0:
+        return max(0, min(100, _js_round(-2.0 * clamped)))
+    return max(101, min(149, _js_round(-clamped + 50.0)))
+
+
+def e50ii_volume_raw_to_db(raw: int) -> float:
+    v = max(0, min(149, int(raw)))
+    if v == 0:
+        return 0.0
+    if v <= 100:
+        return -(v / 2.0)
+    return -float(v - 50)
+
+
+# D900: -99.0 .. +8.0 dB -> 0 .. 214 (raw = round(2*dB + 198))
+def d900_volume_db_to_raw(db: float) -> int:
+    clamped = max(-99.0, min(8.0, float(db)))
+    return max(0, min(214, _js_round(2.0 * clamped + 198.0)))
+
+
+def d900_volume_raw_to_db(raw: int) -> float:
+    v = max(0, min(214, int(raw)))
+    return (v - 198) * 0.5
+
+
+def gen2_volume_db_to_raw(family: str, db: float, volume_step: str = "half_db") -> int:
+    if family == "e50ii":
+        return e50ii_volume_db_to_raw(db)
+    if family == "d900":
+        return d900_volume_db_to_raw(db)
+    return dx5ii_volume_db_to_raw(db, volume_step)
+
+
+def gen2_volume_raw_to_db(family: str, raw: int, volume_step: str = "half_db") -> float:
+    if family == "e50ii":
+        return e50ii_volume_raw_to_db(raw)
+    if family == "d900":
+        return d900_volume_raw_to_db(raw)
+    return dx5ii_volume_raw_to_db(raw, volume_step)
+
+
+def decode_gen2_balance_steps(raw: int) -> int:
+    """将 Gen2 有符号 0.1 dB 平衡值（-95..+95，步长 5）转为 UI 步数 (-19..+19)。"""
+    signed = _s32(raw)
+    clamped = max(-95, min(95, 5 * _js_round(signed / 5.0)))
+    return clamped // 5
+
+
+def encode_gen2_balance_steps(steps: int) -> int:
+    """将 UI 平衡步数 (-19..+19) 编码为 Gen2 有符号 0.1 dB 整数 (-95..+95 -> uint32)。"""
+    clamped = max(-19, min(19, int(round(steps))))
+    return (clamped * 5) & 0xFFFFFFFF
+
+
+def decode_gen2_sampling(raw: int) -> Tuple[Optional[int], Optional[str]]:
+    """解析 Gen2 采样率码（1..16 查表，>=8000 直接视为 Hz）。"""
+    v = int(raw) & 0xFFFFFFFF
+    if v == 0:
+        return None, None
+    if v < len(GEN2_SAMPLE_RATE_TABLE):
+        hz = GEN2_SAMPLE_RATE_TABLE[v]
+        return (hz, "DSD" if hz > 768000 else "PCM") if hz > 0 else (None, None)
+    if v >= 8000:
+        return v, ("DSD" if v > 768000 else "PCM")
+    return None, None
+
+
 # ---------------------------------------------------------------------------
-# 业务字段编解码
+# DX1 II 业务字段编解码
 # ---------------------------------------------------------------------------
 
 def is_valid_output_mask(output_mask: int, fixed_0db: bool = False) -> bool:
-    """校验输出掩码合法性（至少 1 路；0dB 固定模式不允许启用 HP）。"""
     if output_mask < 1 or output_mask > int(OutputBit.ALL):
         return False
     if fixed_0db and (output_mask & OutputBit.HP):
@@ -701,7 +961,6 @@ def encode_output_state_word(
     control_target: str,
     peq_route: str,
 ) -> int:
-    """编码 0x810A 第 2 帧 state 控制字。"""
     if not is_valid_output_mask(output_mask, fixed_0db):
         raise ValueError(f"Invalid DX1 II output state: mask={output_mask}, fixed_0db={fixed_0db}")
     peq_code = PEQ_ROUTE_TO_CODE.get(peq_route)
@@ -717,12 +976,10 @@ def encode_output_state_word(
 
 
 def encode_mute_word(analog_muted: bool, opt_muted: bool) -> int:
-    """编码 0x810A 第 7 帧 mute 控制字。"""
     return (1 if analog_muted else 0) | (2 if opt_muted else 0)
 
 
 def encode_balance(value: int) -> int:
-    """编码声道平衡 (-19..+19 -> 0..38；0 居中，1..19 左偏，20..38 右偏)。"""
     clamped = max(-19, min(19, int(round(value))))
     if clamped == 0:
         return 0
@@ -732,7 +989,6 @@ def encode_balance(value: int) -> int:
 
 
 def decode_balance(raw: int) -> Optional[int]:
-    """解码声道平衡 (0..38 -> -19..+19)。"""
     if not isinstance(raw, int) or raw < 0 or raw > 38:
         return None
     if raw == 0:
@@ -743,7 +999,6 @@ def decode_balance(raw: int) -> Optional[int]:
 
 
 def encode_auto_screen_off(timeout: Union[int, str]) -> int:
-    """编码自动息屏超时 (5/10/30/60/'off' -> 0..4)。"""
     if timeout not in AUTO_SCREEN_OFF_VALUES:
         raise ValueError(f"Unsupported auto_screen_off value: {timeout}")
     return AUTO_SCREEN_OFF_VALUES.index(timeout)
@@ -756,7 +1011,6 @@ def decode_auto_screen_off(raw: int) -> Optional[Union[int, str]]:
 
 
 def encode_auto_standby(timeout: Union[int, str]) -> int:
-    """编码自动待机超时 (1/5/10/'off' -> 5/0/1/4)。"""
     if timeout not in AUTO_STANDBY_TO_RAW:
         raise ValueError(f"Unsupported auto_standby value: {timeout}")
     return AUTO_STANDBY_TO_RAW[timeout]
@@ -767,7 +1021,6 @@ def decode_auto_standby(raw: int) -> Optional[Union[int, str]]:
 
 
 def encode_knob_action(action: str, mask: int = 0) -> int:
-    """编码旋钮单击/双击功能字。"""
     code = KNOB_ACTION_TO_CODE.get(action)
     if code is None:
         raise ValueError(f"Unsupported knob action: {action}")
@@ -775,7 +1028,6 @@ def encode_knob_action(action: str, mask: int = 0) -> int:
 
 
 def decode_knob_action(raw: int) -> Optional[Tuple[str, int]]:
-    """解码旋钮功能字，返回 (action, mask)。"""
     code = (raw >> 16) & 0xFFFF
     action = CODE_TO_KNOB_ACTION.get(code)
     if action is None:
@@ -790,7 +1042,6 @@ def decode_device_ui_state(raw: int) -> Optional[str]:
 
 
 def decode_bcd_version(raw: int) -> Optional[str]:
-    """解析 BCD 风格十六进制版本号，例如 0x0324 -> '3.24'，0x2324 -> '23.24'。"""
     if raw <= 0 or raw > 0xFFFFFFFF:
         return None
     hex_str = f"{raw:x}"
@@ -800,7 +1051,6 @@ def decode_bcd_version(raw: int) -> Optional[str]:
 
 
 def decode_uac_versions(raw: int) -> Tuple[Optional[str], Optional[str]]:
-    """解析 0x8105 返回的 UAC1 与 UAC2 版本号，返回 (uac1, uac2)。"""
     hi = (raw >> 16) & 0xFFFF
     lo = raw & 0xFFFF
     uac2 = decode_bcd_version(hi) if (hi & 0xF000) == 0x2000 else None
@@ -809,7 +1059,6 @@ def decode_uac_versions(raw: int) -> Tuple[Optional[str], Optional[str]]:
 
 
 def decode_web_feature_flag(frame: HidFrame) -> Optional[int]:
-    """解析 0x8107 功能标志位（192=Next, 128=Legacy, 64=Unsupported）。"""
     if (
         frame.cmd != Cmd.WEB_FEATURE_FLAG
         or frame.total_frame_len != 1
@@ -829,7 +1078,6 @@ def feature_flag_to_mode(flag: Optional[int]) -> str:
 
 
 def decode_sampling(raw: int) -> Tuple[Optional[int], Optional[str]]:
-    """解析 0x1107 采样率，返回 (rate_hz, 'PCM'|'DSD'|None)。"""
     if raw <= 0:
         return None, None
     fmt = "DSD" if raw > 768000 else "PCM"
@@ -837,7 +1085,6 @@ def decode_sampling(raw: int) -> Tuple[Optional[int], Optional[str]]:
 
 
 def format_sample_rate(sample_rate: Optional[int], sample_format: Optional[str]) -> str:
-    """格式化采样率显示文本，如 'PCM 192kHz'、'PCM 44.1kHz'、'DSD64'、'未锁定'。"""
     if not sample_rate or sample_rate <= 0:
         return "未锁定"
     dsd_names = {
@@ -859,7 +1106,6 @@ def format_sample_rate(sample_rate: Optional[int], sample_format: Optional[str])
 
 
 def is_vu_capabilities_supported(data: int) -> bool:
-    """严格对齐模块 84917 函数 L(e)：检查 0x111E VU 能力字。"""
     return (
         ((data >> 24) & 0xFF) == 2
         and ((data >> 16) & 0xFF) == 20
@@ -869,7 +1115,6 @@ def is_vu_capabilities_supported(data: int) -> bool:
 
 
 def sample_rate_to_vu_format(sample_rate: Optional[int], sample_format: Optional[str]) -> Optional[int]:
-    """将采样率映射为 VU 帧的 playbackFormat 编码（用于切换时过滤旧帧）。"""
     if sample_format == "DSD":
         return 15
     if sample_format == "PCM" and sample_rate in VU_SAMPLE_RATES:
@@ -880,18 +1125,16 @@ def sample_rate_to_vu_format(sample_rate: Optional[int], sample_format: Optional
 
 
 def decode_eq_enable_state(raw: int) -> bool:
-    """对齐 mod_20351.js：(4 & t) != 0 ? (2 & t) != 0 : (1 & t) != 0。"""
     if raw & 4:
         return bool(raw & 2)
     return bool(raw & 1)
 
 
 # ---------------------------------------------------------------------------
-# 0x810A (12 帧) 与 0x810D (7 帧) 编解码与拼包器
+# DX1 II 多帧编解码：0x810A (12 帧) 与 0x810D (7 帧)
 # ---------------------------------------------------------------------------
 
 def decode_output_state_words(words: Sequence[int]) -> Optional[OutputStateData]:
-    """将 0x810A 收集齐的 12 个 uint32 解码为 OutputStateData。"""
     if len(words) != 12:
         return None
     proto_word = words[OutputFrameIndex.PROTOCOL - 1]
@@ -929,7 +1172,6 @@ def decode_output_state_words(words: Sequence[int]) -> Optional[OutputStateData]
     control_target = "opt" if ((state_word >> 5) & 1) else "analog"
     peq_route = CODE_TO_PEQ_ROUTE[peq_code]
 
-    # 一致性校验（对齐 mod_20351.js 函数 M）
     if not fixed_0db and not is_target_available(output_mask, control_target):
         return None
     if volume_linked and (fixed_0db or not has_analog_output(output_mask) or not has_opt_output(output_mask)):
@@ -979,7 +1221,6 @@ def decode_output_state_words(words: Sequence[int]) -> Optional[OutputStateData]
 
 
 def decode_output_incremental(frame: HidFrame) -> Optional[dict[str, Any]]:
-    """解码 0x810A 单帧增量推送（音量 3..6 或静音 7）。"""
     if frame.cmd != Cmd.OUTPUT_STATE or frame.total_frame_len != 12:
         return None
     if OutputFrameIndex.HP_VOLUME <= frame.cur_frame <= OutputFrameIndex.OPT_VOLUME:
@@ -1003,7 +1244,6 @@ def decode_output_incremental(frame: HidFrame) -> Optional[dict[str, Any]]:
 
 
 def decode_cycle_range_words(words: Sequence[int]) -> Optional[CycleRangeData]:
-    """将 0x810D 收集齐的 7 个 uint32 解码为 CycleRangeData。"""
     if len(words) != 7:
         return None
     proto_word = words[CycleFrameIndex.PROTOCOL - 1]
@@ -1033,7 +1273,6 @@ def decode_cycle_range_words(words: Sequence[int]) -> Optional[CycleRangeData]:
 
 
 def build_output_write_report(field: str, value: int) -> bytes:
-    """构造 0x810A 写命令 17 字节 HID 报文。"""
     index_map = {
         "state": OutputFrameIndex.STATE,
         "hp_volume": OutputFrameIndex.HP_VOLUME,
@@ -1061,7 +1300,6 @@ def build_output_write_report(field: str, value: int) -> bytes:
 
 
 def build_cycle_write_report(group: str, mask: int) -> bytes:
-    """构造 0x810D 循环范围写命令 17 字节 HID 报文。"""
     canon = CYCLE_GROUP_ALIASES.get(group)
     if canon is None:
         raise ValueError(f"Unsupported cycle range group: {group}")
@@ -1080,12 +1318,192 @@ def build_cycle_write_report(group: str, mask: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# 多帧拼包器：Output (0x810A) / Cycle (0x810D) / Mic (0x8112) / PEQ (0x1106)
+# Gen2 多帧设置快照解码器（DX5 II / E50 II / DX9 Discrete / D900）
+# ---------------------------------------------------------------------------
+
+def _pick(seq: Sequence[str], idx: int, default: str) -> str:
+    return seq[idx] if 0 <= idx < len(seq) else default
+
+
+def _decode_embedded_name(words: Sequence[int], start: int = 1, count: int = 8) -> Optional[str]:
+    buf = bytearray()
+    for i in range(count):
+        if start + i >= len(words):
+            break
+        w = words[start + i] & 0xFFFFFFFF
+        for b in (w & 0xFF, (w >> 8) & 0xFF, (w >> 16) & 0xFF, (w >> 24) & 0xFF):
+            if b == 0:
+                return buf.decode("utf-8", errors="replace").strip() or None
+            buf.append(b)
+    return buf.decode("utf-8", errors="replace").strip() or None
+
+
+def decode_dx5ii_settings_words(words: Sequence[int]) -> Optional[Gen2SettingsSnapshot]:
+    """解析 DX5 II 0x710C 多帧设置快照（45 帧标准版或 52 帧 v2.40+ 版）。"""
+    if len(words) < 45:
+        return None
+    vol_step = "one_db" if (words[32] & 1) else "half_db"
+    vol_db = dx5ii_volume_raw_to_db(words[9], vol_step)
+    sr, fmt = decode_gen2_sampling(words[27])
+    conv_mask = words[43]
+    conv = "c2" if conv_mask == 2 else "c1"
+    simple_map = {1: "s1", 2: "s2", 4: "s3", 8: "s4"}
+    simple = simple_map.get(words[44], "s1")
+
+    screen_off: Union[int, str] = "off"
+    knob_double = "output_select"
+    if len(words) >= 52:
+        raw_to = words[48]
+        screen_off = raw_to if raw_to in (10, 30, 60) else "off"
+        knob_double = _pick(DX5II_KNOB_CODES, words[51], "output_select")
+
+    return Gen2SettingsSnapshot(
+        family="dx5ii",
+        powered=(words[0] == 1),
+        volume_db=vol_db,
+        muted=(words[10] == 1),
+        input_source=_pick(DX5II_INPUT_CODES, words[11], "usb"),
+        output_mode_id=_pick(DX5II_OUTPUT_CODES, words[12], "all"),
+        high_gain=(words[13] == 1),
+        home_page=_pick(HOME_PAGE_CODES, words[14], "normal"),
+        power_trigger=_pick(POWER_TRIGGER_CODES, words[16], "signal"),
+        balance_steps=decode_gen2_balance_steps(words[17]),
+        pcm_filter=max(0, min(7, int(words[18]))),
+        line_mode="dac" if words[19] == 1 else "preamp",
+        bluetooth_mode=_pick(DX5II_BT_MODE_CODES, words[20], "always"),
+        remote_enabled=(words[22] == 1),
+        knob_single_action=_pick(DX5II_KNOB_CODES, words[23], "input_select"),
+        knob_double_action=knob_double,
+        uac_mode="uac2" if words[24] == 1 else "uac1",
+        brightness=max(1, min(3, int(words[25]) + 1)),
+        sample_rate=sr,
+        sample_format=fmt,
+        opt_input_mode=1 if words[29] == 1 else 0,
+        volume_step=vol_step,
+        polarity="reverse" if words[33] == 1 else "normal",
+        crossfeed_type=_pick(CROSSFEED_TYPE_CODES, words[42], "off"),
+        crossfeed_conv=conv,
+        crossfeed_simple=simple,
+        auto_screen_off=screen_off,
+        device_name=_decode_embedded_name(words, 1, 8),
+    )
+
+
+def decode_e50ii_settings_words(words: Sequence[int]) -> Optional[Gen2SettingsSnapshot]:
+    """解析 E50 II 0x710C 49 帧设置快照（偏移为字节 / 4）。"""
+    if len(words) < 49:
+        return None
+    sr, fmt = decode_gen2_sampling(words[27])
+    raw_dim = words[35]
+    dim_val: Union[int, str] = raw_dim if raw_dim in (5, 10, 30, 60) else "off"
+    raw_stby = words[26]
+    stby_val: Union[int, str] = raw_stby if raw_stby in (1, 5, 10) else "off"
+
+    return Gen2SettingsSnapshot(
+        family="e50ii",
+        powered=(words[0] != 0),
+        volume_db=e50ii_volume_raw_to_db(words[9]),
+        muted=(words[10] != 0),
+        input_source=_pick(DX5II_INPUT_CODES, words[11], "usb"),
+        output_mode_id=_pick(E50II_OUTPUT_CODES, words[12], "both"),
+        peq_enabled=(words[13] != 0),
+        peq_slot=max(0, min(2, int(words[14]))),
+        bluetooth_mode=_pick(E50II_BT_MODE_CODES, words[15], "always"),
+        remote_enabled=(words[18] != 0),
+        uac_mode="uac2" if words[19] == 0 else "uac1",
+        brightness=max(1, min(3, int(words[20]) + 1)),
+        pcm_filter=max(0, min(5, int(words[23]))),
+        line_mode="dac" if words[25] != 0 else "preamp",
+        auto_standby=stby_val,
+        sample_rate=sr,
+        sample_format=fmt,
+        output_level="5V" if words[29] != 0 else "4V",
+        balance_steps=decode_gen2_balance_steps(words[33]),
+        polarity="reverse" if words[34] != 0 else "normal",
+        auto_screen_off=dim_val,
+        display_mode="sampleRate" if words[36] != 0 else "volume",
+        device_name=_decode_embedded_name(words, 1, 8),
+    )
+
+
+def decode_dx9d_settings_words(words: Sequence[int]) -> Optional[Gen2SettingsSnapshot]:
+    """解析 DX9 Discrete 0x710C 56 帧设置快照。"""
+    if len(words) < 56:
+        return None
+    vol_step = "one_db" if (words[32] != 0) else "half_db"
+    vol_db = dx5ii_volume_raw_to_db(words[9], vol_step)
+    sr, fmt = decode_gen2_sampling(words[27])
+    return Gen2SettingsSnapshot(
+        family="dx9d",
+        powered=(words[0] != 0),
+        volume_db=vol_db,
+        muted=(words[10] != 0),
+        input_source=_pick(FLAGSHIP_INPUT_CODES, words[11], "usb"),
+        output_mode_id=_pick(DX9D_OUTPUT_CODES, words[12], "all"),
+        high_gain=(words[13] != 0),
+        home_page=_pick(HOME_PAGE_CODES, words[14], "normal"),
+        power_trigger=_pick(POWER_TRIGGER_CODES, words[16], "signal"),
+        balance_steps=decode_gen2_balance_steps(words[17]),
+        line_mode="dac" if words[19] != 0 else "preamp",
+        bluetooth_mode="always" if words[20] != 0 else "off",
+        remote_enabled=(words[22] != 0),
+        uac_mode="uac2" if words[24] != 0 else "uac1",
+        brightness=max(1, min(4, int(words[25]) + 1)),
+        sample_rate=sr,
+        sample_format=fmt,
+        volume_step=vol_step,
+        polarity="reverse" if words[33] != 0 else "normal",
+        crossfeed_type=_pick(CROSSFEED_TYPE_CODES, words[42], "off"),
+        crossfeed_conv=_pick(CROSSFEED_CONV_CODES, words[43], "c1"),
+        crossfeed_simple=_pick(CROSSFEED_SIMPLE_CODES, words[44], "s1"),
+        uac2_version=decode_bcd_version(words[45]),
+        software_version=decode_bcd_version(words[46]),
+        peq_enabled=(words[54] != 0),
+        peq_slot=max(0, min(9, int(words[55]))),
+        device_name=_decode_embedded_name(words, 1, 8),
+    )
+
+
+def decode_d900_settings_words(words: Sequence[int]) -> Optional[Gen2SettingsSnapshot]:
+    """解析 D900 0x710C 51 帧设置快照。"""
+    if len(words) < 51:
+        return None
+    sr, fmt = decode_gen2_sampling(words[26])
+    return Gen2SettingsSnapshot(
+        family="d900",
+        powered=(words[0] != 0),
+        volume_db=d900_volume_raw_to_db(words[9]),
+        muted=(words[10] != 0),
+        input_source=_pick(FLAGSHIP_INPUT_CODES, words[11], "usb"),
+        output_mode_id=_pick(D900_OUTPUT_CODES, words[12], "all"),
+        output_level="5V" if words[13] != 0 else "4V",
+        home_page=_pick(HOME_PAGE_CODES, words[14], "normal"),
+        power_trigger=_pick(POWER_TRIGGER_CODES, words[16], "signal"),
+        balance_steps=decode_gen2_balance_steps(words[17]),
+        uac_mode="uac2" if words[19] != 0 else "uac1",
+        bluetooth_mode="always" if words[20] != 0 else "off",
+        remote_enabled=(words[22] != 0),
+        brightness=max(1, min(4, int(words[24]) + 1)),
+        sample_rate=sr,
+        sample_format=fmt,
+        volume_step="one_db" if words[30] != 0 else "half_db",
+        polarity="reverse" if words[31] != 0 else "normal",
+        crossfeed_type=_pick(CROSSFEED_TYPE_CODES, words[43], "off"),
+        crossfeed_conv=_pick(CROSSFEED_CONV_CODES, words[44], "c1"),
+        crossfeed_simple=_pick(CROSSFEED_SIMPLE_CODES, words[45], "s1"),
+        peq_enabled=(words[47] != 0),
+        peq_slot=max(0, min(9, int(words[48]))),
+        software_version=decode_bcd_version(words[49]),
+        uac2_version=decode_bcd_version(words[50]),
+        device_name=_decode_embedded_name(words, 1, 8),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 多帧拼包器：DX1 II (Output/Cycle/Mic/PEQ) + Gen2 (Settings/VU)
 # ---------------------------------------------------------------------------
 
 class OutputStateAssembler:
-    """拼装 0x810A (12 帧) 完整快照，并识别单帧增量音量/静音推送。"""
-
     def __init__(self) -> None:
         self._frames: Optional[list[Optional[int]]] = None
 
@@ -1093,30 +1511,23 @@ class OutputStateAssembler:
         self._frames = None
 
     def ingest(self, frame: HidFrame) -> Tuple[Optional[OutputStateData], Optional[dict[str, Any]]]:
-        """摄入一帧，返回 (完整快照, 增量字典)（二者至多其一非 None）。"""
         if frame.cmd != Cmd.OUTPUT_STATE or frame.total_frame_len != 12:
             return None, None
         if frame.cur_frame < 1 or frame.cur_frame > 12:
             return None, None
-
         if self._frames is None and frame.cur_frame != 1:
             return None, decode_output_incremental(frame)
-
         if self._frames is None or frame.cur_frame == 1:
             self._frames = [None] * 12
-
         self._frames[frame.cur_frame - 1] = frame.data
         if any(w is None for w in self._frames):
             return None, None
-
         words = [int(w) for w in self._frames if w is not None]
         self._frames = None
         return decode_output_state_words(words), None
 
 
 class CycleRangeAssembler:
-    """拼装 0x810D (7 帧) 循环范围快照。"""
-
     def __init__(self) -> None:
         self._frames: Optional[list[Optional[int]]] = None
 
@@ -1128,24 +1539,19 @@ class CycleRangeAssembler:
             return None
         if frame.cur_frame < 1 or frame.cur_frame > 7:
             return None
-
         if self._frames is None and frame.cur_frame != 1:
             return None
         if self._frames is None or frame.cur_frame == 1:
             self._frames = [None] * 7
-
         self._frames[frame.cur_frame - 1] = frame.data
         if any(w is None for w in self._frames):
             return None
-
         words = [int(w) for w in self._frames if w is not None]
         self._frames = None
         return decode_cycle_range_words(words)
 
 
 class MicStateAssembler:
-    """拼装 0x8112 (4 帧，严格 CRC16 校验，1s 超时窗口) 硬件麦克风状态。"""
-
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._words: list[int] = []
@@ -1168,7 +1574,6 @@ class MicStateAssembler:
         if frame.cur_frame == 1:
             self.reset()
             self._started_at = now
-
         if (now - self._started_at) >= 1.0 or frame.cur_frame != len(self._words) + 1:
             self.reset()
             return None
@@ -1201,8 +1606,112 @@ class MicStateAssembler:
         )
 
 
+class Gen2SettingsAssembler:
+    """拼装 Gen2 (DX5 II / E50 II / DX9D / D900) 的 0x710C 多帧设置快照（自动兼容 0-based / 1-based）。"""
+
+    def __init__(self) -> None:
+        self._total: int = 0
+        self._index_base: int = 0
+        self._words: List[Optional[int]] = []
+
+    def reset(self) -> None:
+        self._total = 0
+        self._index_base = 0
+        self._words = []
+
+    def ingest(self, frame: HidFrame, family: str) -> Optional[Gen2SettingsSnapshot]:
+        if frame.cmd != CmdGen2.GET_SETTINGS or frame.total_frame_len < 45:
+            return None
+        total = frame.total_frame_len
+        cur = frame.cur_frame
+
+        if self._total != total or (cur == self._index_base and any(w is not None for w in self._words)):
+            if cur == 0:
+                base = 0
+            elif cur == 1:
+                base = 1
+            else:
+                base = 1 if family == "e50ii" else 0
+            self._total = total
+            self._index_base = base
+            self._words = [None] * total
+
+        idx = cur - self._index_base
+        if idx < 0 or idx >= self._total:
+            return None
+
+        self._words[idx] = frame.data & 0xFFFFFFFF
+        if any(w is None for w in self._words):
+            return None
+
+        words = [int(w) for w in self._words if w is not None]
+        self.reset()
+        if family == "dx5ii":
+            return decode_dx5ii_settings_words(words)
+        if family == "e50ii":
+            return decode_e50ii_settings_words(words)
+        if family == "dx9d":
+            return decode_dx9d_settings_words(words)
+        if family == "d900":
+            return decode_d900_settings_words(words)
+        return None
+
+
+class Gen2VuAssembler:
+    """拼装 Gen2 (DX5 II / DX9D / D900: 0x7130; E50 II: 0x7137) 2 帧实时左右声道 VU 电平。"""
+
+    def __init__(self) -> None:
+        self._bytes: List[Optional[int]] = []
+        self._total: int = 0
+        self._base: int = 0
+
+    def reset(self) -> None:
+        self._bytes = []
+        self._total = 0
+        self._base = 0
+
+    def ingest(self, frame: HidFrame) -> Optional[Tuple[float, float, float, float]]:
+        """返回 (left_height, right_height, left_db, right_db) 或 None。"""
+        if frame.cmd not in (CmdGen2.VU_DATA, CmdGen2.E50II_VU):
+            return None
+        w = frame.data & 0xFFFFFFFF
+        chunk = [w & 0xFF, (w >> 8) & 0xFF, (w >> 16) & 0xFF, (w >> 24) & 0xFF]
+
+        total = max(1, frame.total_frame_len)
+        if total == 1:
+            self.reset()
+            l_pct = max(0, min(100, _s16(chunk[0], chunk[1])))
+            r_pct = max(0, min(100, _s16(chunk[2], chunk[3])))
+            l_h = l_pct / 100.0
+            r_h = r_pct / 100.0
+            return l_h, r_h, -60.0 + 60.0 * l_h, -60.0 + 60.0 * r_h
+
+        cur = frame.cur_frame
+        if self._total != total or (cur == self._base and any(b is not None for b in self._bytes)):
+            base = 0 if cur == 0 else (1 if cur == 1 else self._base)
+            self._total = total
+            self._base = base
+            self._bytes = [None] * (4 * total)
+
+        idx = cur - self._base
+        if idx < 0 or idx >= self._total:
+            self.reset()
+            return None
+        for i, b in enumerate(chunk):
+            self._bytes[4 * idx + i] = b
+
+        if len(self._bytes) >= 8 and all(b is not None for b in self._bytes[:8]):
+            b = [int(x) for x in self._bytes[:8] if x is not None]
+            self.reset()
+            l_db = float(_s16(b[0], b[1]))
+            r_db = float(_s16(b[2], b[3]))
+            l_db = max(-60.0, min(0.0, l_db))
+            r_db = max(-60.0, min(0.0, r_db))
+            return vu_db_to_height(l_db), vu_db_to_height(r_db), l_db, r_db
+        return None
+
+
 def decode_peq_config_words(words: Sequence[int]) -> Optional[PeqConfigInfo]:
-    """解析 74/78 字机内 PEQ 配置块的名称与使能标志（对齐模块 24729）。"""
     if len(words) < 74:
         return None
     raw_bytes = bytearray()
@@ -1227,7 +1736,7 @@ def decode_peq_config_words(words: Sequence[int]) -> Optional[PeqConfigInfo]:
 
 
 class PeqUploadAssembler:
-    """拼装 0x1106 机内 3 组 PEQ 配置上传流（2 帧头 + N×74/78 帧数据）。"""
+    """拼装 0x1106 机内 PEQ 配置上传流（兼容 3 组 / 5 组 / 10 组配置）。"""
 
     def __init__(self) -> None:
         self._buffer: dict[int, int] = {}
@@ -1246,7 +1755,6 @@ class PeqUploadAssembler:
         self._emitted = False
 
     def ingest(self, frame: HidFrame) -> Optional[list[PeqConfigInfo]]:
-        """摄入一帧 0x1106，收齐全部配置后返回 PeqConfigInfo 列表。"""
         if frame.cmd != Cmd.UPLOAD:
             return None
         total = frame.total_frame_len

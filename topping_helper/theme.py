@@ -1,4 +1,8 @@
-"""G-Helper 风格白底粉重点色亮色主题配色、强调色管理、用户配置持久化与 Win11 DWM 辅助。"""
+"""G-Helper 风格白底粉重点色亮色主题配色、强调色管理、跨平台配置持久化与原生窗口样式。
+
+同时适配 macOS (PingFang SC / SF Pro / SF Mono + ~/Library/Application Support/Topping-Helper)
+与 Windows 10/11 (Segoe UI Variable / Microsoft YaHei UI / Cascadia Mono + %APPDATA%\\Topping-Helper + DWM 圆角)。
+"""
 
 from __future__ import annotations
 
@@ -14,7 +18,6 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase
 from PySide6.QtWidgets import QWidget
 
 
-# 亮色瓷白 × 樱粉调色板（高通透浅色 G-Helper 硬件控台）
 COLORS: Dict[str, str] = {
     "bg_window": "#FAF8FB",
     "bg_card": "#FFFFFF",
@@ -118,7 +121,6 @@ ACCENTS: Dict[str, AccentPreset] = {
 
 DEFAULT_ACCENT = "sakura_pink"
 
-# 旧暗色版本强调色键自动迁移映射（确保老用户打开即切换为白底樱花粉）
 _LEGACY_ACCENT_MAP: Dict[str, str] = {
     "rog_red": "sakura_pink",
     "topping_cyan": "sakura_pink",
@@ -128,7 +130,6 @@ _LEGACY_ACCENT_MAP: Dict[str, str] = {
 
 
 def get_accent(accent_key: str) -> AccentPreset:
-    """获取强调色对象，旧键或未知键自动回落到默认樱花粉。"""
     mapped = _LEGACY_ACCENT_MAP.get(accent_key, accent_key)
     return ACCENTS.get(mapped, ACCENTS[DEFAULT_ACCENT])
 
@@ -144,22 +145,36 @@ class AppSettings:
 
 
 def get_config_path() -> Path:
-    """获取配置文件路径（%APPDATA%\\DX1II-Helper\\config.json）。"""
+    """获取当前平台标准配置文件路径。
+
+    - macOS: ~/Library/Application Support/Topping-Helper/config.json
+    - Windows: %APPDATA%\\Topping-Helper\\config.json
+    - Linux/其他: ~/.config/topping-helper/config.json
+    """
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Topping-Helper" / "config.json"
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = (Path(appdata) / "Topping-Helper") if appdata else (Path.home() / ".topping-helper")
+        return base / "config.json"
+    return Path.home() / ".config" / "topping-helper" / "config.json"
+
+
+def _get_legacy_dx1ii_config_path() -> Path:
     appdata = os.environ.get("APPDATA")
     if appdata:
-        base = Path(appdata) / "DX1II-Helper"
-    else:
-        base = Path.home() / ".dx1ii-helper"
-    return base / "config.json"
+        return Path(appdata) / "DX1II-Helper" / "config.json"
+    return Path.home() / ".dx1ii-helper" / "config.json"
 
 
 def load_settings() -> AppSettings:
-    """从本地 JSON 读取用户偏好设置（自动将旧暗色强调色迁移至樱花粉）。"""
+    """从本地 JSON 读取用户偏好（首次从 DX1II-Helper 升级至 Topping-Helper v2.0.0 时自动迁移旧配置）。"""
     path = get_config_path()
-    if not path.exists():
+    src_path = path if path.exists() else _get_legacy_dx1ii_config_path()
+    if not src_path.exists():
         return AppSettings()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(src_path.read_text(encoding="utf-8"))
         raw_accent = str(raw.get("accent", DEFAULT_ACCENT))
         accent = _LEGACY_ACCENT_MAP.get(raw_accent, raw_accent)
         if accent not in ACCENTS:
@@ -170,7 +185,7 @@ def load_settings() -> AppSettings:
             vu_collapsed=bool(raw.get("vu_collapsed", False)),
             vu_muted=bool(raw.get("vu_muted", False)),
         )
-        if raw_accent != accent:
+        if raw_accent != accent or src_path != path:
             save_settings(settings)
         return settings
     except Exception:
@@ -178,7 +193,6 @@ def load_settings() -> AppSettings:
 
 
 def save_settings(settings: AppSettings) -> None:
-    """将用户偏好设置写入本地 JSON。"""
     path = get_config_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -191,19 +205,20 @@ def save_settings(settings: AppSettings) -> None:
 
 
 def get_app_font(point_size: int = 9, bold: bool = False) -> QFont:
-    """获取适配中文与 Win11 视觉的主界面字体。"""
+    """获取适配 macOS / Windows 中文与系统视觉的主界面字体。"""
     available = set(QFontDatabase.families())
-    for family in (
-        "Segoe UI Variable Text",
-        "Microsoft YaHei UI",
-        "Segoe UI",
-        "Microsoft YaHei",
-    ):
+    if sys.platform == "darwin":
+        candidates = ("PingFang SC", "SF Pro Text", "Hiragino Sans GB", "Helvetica Neue")
+        pt = point_size + 3  # macOS Qt 点号偏小，+3 对齐 12px 观感
+    else:
+        candidates = ("Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", "Microsoft YaHei")
+        pt = point_size
+    for family in candidates:
         if family in available:
-            font = QFont(family, point_size)
+            font = QFont(family, pt)
             font.setBold(bold)
             return font
-    font = QFont("Microsoft YaHei UI", point_size)
+    font = QFont(candidates[0], pt)
     font.setBold(bold)
     return font
 
@@ -211,37 +226,41 @@ def get_app_font(point_size: int = 9, bold: bool = False) -> QFont:
 def get_mono_font(point_size: int = 10, bold: bool = False) -> QFont:
     """获取用于音量、平衡与版本号读数的等宽字体。"""
     available = set(QFontDatabase.families())
-    for family in ("Cascadia Mono", "JetBrains Mono", "Consolas", "Courier New"):
+    if sys.platform == "darwin":
+        candidates = ("Menlo", "Monaco", "JetBrains Mono", "Courier New")
+        pt = point_size + 2
+    else:
+        candidates = ("Cascadia Mono", "JetBrains Mono", "Consolas", "Courier New")
+        pt = point_size
+    for family in candidates:
         if family in available:
-            font = QFont(family, point_size)
+            font = QFont(family, pt)
             font.setBold(bold)
             return font
-    font = QFont("Consolas", point_size)
+    font = QFont(candidates[0], pt)
     font.setBold(bold)
     return font
 
 
 def apply_win11_rounded_corners(widget: QWidget, prefer_small: bool = False) -> None:
-    """在 Windows 11 上启用 DWM 原生圆角并关闭暗色窗口标记以契合白底亮色风。"""
+    """在 Windows 11 上启用 DWM 原生圆角并关闭暗色窗口标记；macOS 安全跳过。"""
     if sys.platform != "win32":
         return
     try:
         hwnd = int(widget.winId())
         if not hwnd:
             return
-        dwm_corner_attr = 33  # DWMWA_WINDOW_CORNER_PREFERENCE
-        preference = ctypes.c_int(3 if prefer_small else 2)  # 2=ROUND, 3=ROUNDSMALL
+        preference = ctypes.c_int(3 if prefer_small else 2)
         ctypes.windll.dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd),
-            ctypes.c_uint(dwm_corner_attr),
+            ctypes.c_uint(33),  # DWMWA_WINDOW_CORNER_PREFERENCE
             ctypes.byref(preference),
             ctypes.sizeof(preference),
         )
-        dark_mode_attr = 20  # DWMWA_USE_IMMERSIVE_DARK_MODE = 0 (Light)
         dark_val = ctypes.c_int(0)
         ctypes.windll.dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd),
-            ctypes.c_uint(dark_mode_attr),
+            ctypes.c_uint(20),  # DWMWA_USE_IMMERSIVE_DARK_MODE = 0 (Light)
             ctypes.byref(dark_val),
             ctypes.sizeof(dark_val),
         )
@@ -250,13 +269,20 @@ def apply_win11_rounded_corners(widget: QWidget, prefer_small: bool = False) -> 
 
 
 def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
-    """构建完整的白底粉重点色 G-Helper 风格 Qt 样式表。"""
+    """构建完整的白底粉重点色 G-Helper 风格 Qt 样式表（自适应 macOS / Windows 字体）。"""
     acc = get_accent(accent_key)
     c = COLORS
+    if sys.platform == "darwin":
+        ui_font = '"PingFang SC", "Helvetica Neue", sans-serif'
+        mono_font = '"Menlo", "Monaco", "PingFang SC", monospace'
+    else:
+        ui_font = '"Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", sans-serif'
+        mono_font = '"Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace'
+
     return f"""
     QWidget {{
         color: {c["text_primary"]};
-        font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+        font-family: {ui_font};
         font-size: 12px;
         selection-background-color: {acc.primary};
         selection-color: {acc.on_accent};
@@ -292,7 +318,7 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
     }}
 
     QLabel[role="mono"] {{
-        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-family: {mono_font};
         font-weight: 600;
         color: {c["text_primary"]};
     }}
@@ -302,7 +328,7 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
     }}
 
     QLabel[role="volume"] {{
-        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-family: {mono_font};
         font-size: 17px;
         font-weight: 700;
         color: {c["text_primary"]};
@@ -313,7 +339,7 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
     }}
 
     QLabel[role="volumeMuted"] {{
-        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-family: {mono_font};
         font-size: 17px;
         font-weight: 700;
         color: {c["danger"]};
@@ -325,7 +351,7 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         border-radius: 5px;
         padding: 1px 5px;
         font-size: 10px;
-        font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
+        font-family: {mono_font};
         color: {c["text_secondary"]};
     }}
 
@@ -335,7 +361,7 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         border-radius: 5px;
         padding: 1px 5px;
         font-size: 10px;
-        font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
+        font-family: {mono_font};
         font-weight: 600;
         color: {acc.text_on_soft};
     }}
@@ -346,9 +372,20 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         border-radius: 5px;
         padding: 1px 5px;
         font-size: 10px;
-        font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
+        font-family: {mono_font};
         font-weight: 600;
         color: {c["success_text"]};
+    }}
+
+    QLabel[role="badgeWarn"] {{
+        background-color: {c["warning_soft"]};
+        border: 1px solid {c["warning_border"]};
+        border-radius: 5px;
+        padding: 1px 5px;
+        font-size: 10px;
+        font-family: {mono_font};
+        font-weight: 600;
+        color: {c["warning_text"]};
     }}
 
     QFrame[card="true"] {{
@@ -370,7 +407,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         min-height: 1px;
     }}
 
-    /* 通用按钮 */
     QPushButton {{
         background-color: {c["bg_control"]};
         border: 1px solid {c["border_control"]};
@@ -396,7 +432,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         color: {c["text_disabled"]};
     }}
 
-    /* 亮色樱粉胶囊切换按钮（轮廓选中态：浅粉底 + 粉框 + 深粉字） */
     QPushButton[role="pill"] {{
         background-color: {c["bg_control"]};
         border: 1px solid {c["border_control"]};
@@ -430,7 +465,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         color: {c["text_disabled"]};
     }}
 
-    /* 实心强调胶囊（粉底白字） */
     QPushButton[role="pillSolid"] {{
         background-color: {c["bg_control"]};
         border: 1px solid {c["border_control"]};
@@ -464,7 +498,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         color: {c["text_disabled"]};
     }}
 
-    /* 分段容器与分段项 */
     QFrame[segmented="true"] {{
         background-color: {c["bg_card_alt"]};
         border: 1px solid {c["border_card"]};
@@ -503,7 +536,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         border-color: transparent;
     }}
 
-    /* 紧凑图标按钮（顶栏） */
     QPushButton[role="icon"] {{
         background-color: transparent;
         border: 1px solid transparent;
@@ -533,7 +565,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         background-color: transparent;
     }}
 
-    /* 带框微型按钮（+/- 音量、保存磁盘、重连） */
     QPushButton[role="mini"] {{
         background-color: {c["bg_control"]};
         border: 1px solid {c["border_control"]};
@@ -565,7 +596,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         color: {c["text_disabled"]};
     }}
 
-    /* 静音激活玫红钮 */
     QPushButton[role="mute"] {{
         background-color: {c["bg_control"]};
         border: 1px solid {c["border_control"]};
@@ -592,7 +622,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         color: {c["text_disabled"]};
     }}
 
-    /* 主强调动作按钮（粉底白字） */
     QPushButton[role="accent"] {{
         background-color: {acc.primary};
         border: 1px solid {acc.primary};
@@ -612,7 +641,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         background-color: {acc.pressed};
     }}
 
-    /* 危险按钮（白底浅玫红 + 深玫红字，hover 实红白字） */
     QPushButton[role="danger"] {{
         background-color: {c["danger_soft"]};
         border: 1px solid {c["danger"]};
@@ -633,7 +661,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         color: #FFFFFF;
     }}
 
-    /* 幽灵按钮（Extra、取消） */
     QPushButton[role="ghost"] {{
         background-color: {c["bg_card"]};
         border: 1px solid {c["border_control"]};
@@ -656,7 +683,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         font-weight: 600;
     }}
 
-    /* 复选框 */
     QCheckBox {{
         spacing: 6px;
         color: {c["text_secondary"]};
@@ -694,7 +720,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         border-color: #E7DFEA;
     }}
 
-    /* 下拉框（白底粉重点色） */
     QComboBox {{
         background-color: #FFFFFF;
         border: 1px solid {c["border_control"]};
@@ -729,13 +754,13 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
     }}
 
     QComboBox::down-arrow {{
-        width: 8px;
-        height: 8px;
+        width: 0px;
+        height: 0px;
         image: none;
         border-left: 4px solid transparent;
         border-right: 4px solid transparent;
         border-top: 5px solid {c["text_secondary"]};
-        margin-right: 6px;
+        margin-right: 7px;
     }}
 
     QComboBox QAbstractItemView {{
@@ -765,7 +790,6 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         color: {acc.text_on_soft};
     }}
 
-    /* 滚动区域与极简亮色滚动条 */
     QScrollArea {{
         background: transparent;
         border: none;
@@ -801,18 +825,18 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         height: 0px;
     }}
 
-    /* 托盘/上下文菜单（纯净白底 + 粉重点色高亮） */
     QMenu {{
         background-color: #FFFFFF;
-        border: 1px solid {c["border_control"]};
-        padding: 5px;
+        border: 1px solid {c["border_window"]};
+        border-radius: 9px;
+        padding: 4px;
         color: {c["text_primary"]};
         font-size: 12px;
     }}
 
     QMenu::item {{
-        padding: 6px 22px 6px 12px;
-        border-radius: 5px;
+        padding: 6px 24px 6px 12px;
+        border-radius: 6px;
         margin: 1px 0px;
         color: {c["text_primary"]};
     }}
@@ -823,7 +847,7 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
     }}
 
     QMenu::item:disabled {{
-        color: {c["text_muted"]};
+        color: {c["text_disabled"]};
         background-color: transparent;
     }}
 
@@ -833,25 +857,12 @@ def build_stylesheet(accent_key: str = DEFAULT_ACCENT) -> str:
         margin: 4px 8px;
     }}
 
-    QMenu::indicator {{
-        width: 12px;
-        height: 12px;
-        margin-left: 4px;
-    }}
-
-    /* 悬浮提示 */
     QToolTip {{
         background-color: #FFFFFF;
         color: {c["text_primary"]};
-        border: 1px solid {acc.border};
+        border: 1px solid {c["border_window"]};
         border-radius: 6px;
-        padding: 4px 8px;
+        padding: 5px 8px;
         font-size: 11px;
-    }}
-
-    /* 对话框 */
-    QDialog {{
-        background-color: {c["bg_window"]};
-        color: {c["text_primary"]};
     }}
     """

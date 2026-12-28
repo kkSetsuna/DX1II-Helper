@@ -1,13 +1,12 @@
-"""G-Helper 风格公共自定义控件库（供主面板 main_window 与扩展面板 extra_window 共用）。"""
+"""G-Helper 风格公共自定义控件库（macOS / Windows 双平台通用）。"""
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 
 from PySide6.QtCore import (
     QPoint,
     QPointF,
-    QRect,
     QRectF,
     QSize,
     Qt,
@@ -17,7 +16,6 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QBrush,
     QColor,
-    QFont,
     QFontMetrics,
     QKeyEvent,
     QLinearGradient,
@@ -31,6 +29,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -52,7 +51,6 @@ from .theme import (
 
 
 def refresh_widget_style(widget: QWidget) -> None:
-    """在修改动态属性后强制刷新 QSS。"""
     style = widget.style()
     if style is not None:
         style.unpolish(widget)
@@ -73,20 +71,10 @@ class ToastOverlay(QLabel):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
 
-    def show_message(
-        self,
-        message: str,
-        level: str = "info",
-        duration_ms: int = 2200,
-    ) -> None:
+    def show_message(self, message: str, level: str = "info", duration_ms: int = 2200) -> None:
         if not message:
             return
-        border_map = {
-            "info": "#DFCFE2",
-            "success": "#4ADE80",
-            "warning": "#FBBF24",
-            "error": "#FB7185",
-        }
+        border_map = {"info": "#DFCFE2", "success": "#4ADE80", "warning": "#FBBF24", "error": "#FB7185"}
         bg_map = {
             "info": "rgba(255, 255, 255, 248)",
             "success": "rgba(236, 253, 245, 250)",
@@ -99,17 +87,14 @@ class ToastOverlay(QLabel):
             "warning": COLORS["warning_text"],
             "error": COLORS["danger_text"],
         }
-        border = border_map.get(level, border_map["info"])
-        bg = bg_map.get(level, bg_map["info"])
-        fg = text_map.get(level, text_map["info"])
         self.setStyleSheet(
-            f"background-color: {bg};"
-            f"border: 1px solid {border};"
-            f"border-radius: 8px;"
-            f"padding: 6px 12px;"
-            f"color: {fg};"
-            f"font-size: 11.5px;"
-            f"font-weight: 600;"
+            f"background-color: {bg_map.get(level, bg_map['info'])};"
+            f"border: 1px solid {border_map.get(level, border_map['info'])};"
+            "border-radius: 8px;"
+            "padding: 6px 12px;"
+            f"color: {text_map.get(level, text_map['info'])};"
+            "font-size: 11.5px;"
+            "font-weight: 600;"
         )
         self.setText(message)
         self._reposition()
@@ -135,14 +120,7 @@ class ToastOverlay(QLabel):
 
 
 class FramelessCardWindow(QWidget):
-    """G-Helper 风格暗黑无边框圆角悬浮窗基类。
-
-    特性：
-    - FramelessWindowHint + Tool（不占任务栏按钮）+ 抗锯齿自绘 12px 圆角 + 1px 细腻描边
-    - 统一管理当前强调色（apply_accent 自动传播到所有支持 set_accent 的子组件）
-    - 支持标题区拖拽微调位置（draggable=True）
-    - 内置 show_toast() 轻量提示条
-    """
+    """G-Helper 风格无边框圆角悬浮窗基类（支持 macOS 透明圆角与 Windows DWM）。"""
 
     def __init__(
         self,
@@ -176,7 +154,6 @@ class FramelessCardWindow(QWidget):
         return self._accent_key
 
     def apply_accent(self, accent_key: str) -> None:
-        """切换强调色并传播到所有支持 set_accent 的子控件。"""
         self._accent_key = get_accent(accent_key).key
         self.setStyleSheet(build_stylesheet(self._accent_key))
         for child in self.findChildren(QWidget):
@@ -185,12 +162,7 @@ class FramelessCardWindow(QWidget):
                 setter(self._accent_key)
         self.update()
 
-    def show_toast(
-        self,
-        message: str,
-        level: str = "info",
-        duration_ms: int = 2200,
-    ) -> None:
+    def show_toast(self, message: str, level: str = "info", duration_ms: int = 2200) -> None:
         self._toast.show_message(message, level=level, duration_ms=duration_ms)
 
     def showEvent(self, event) -> None:  # type: ignore[override]
@@ -224,10 +196,7 @@ class FramelessCardWindow(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if (
-            self._drag_pos is not None
-            and event.buttons() & Qt.MouseButton.LeftButton
-        ):
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
             event.accept()
             return
@@ -239,7 +208,7 @@ class FramelessCardWindow(QWidget):
 
 
 class SectionCard(QFrame):
-    """G-Helper 风格分组卡片容器（#222226 底色 + 10px 圆角 + 1px 细腻边框）。"""
+    """分组卡片容器。"""
 
     def __init__(
         self,
@@ -294,14 +263,9 @@ class SectionCard(QFrame):
 
 
 class StatusDot(QWidget):
-    """小巧精致的状态指示灯（支持在线绿、待机琥珀、离线灰，以及重连呼吸动画）。"""
+    """状态指示灯（支持在线绿、待机琥珀、离线灰与呼吸动画）。"""
 
-    def __init__(
-        self,
-        color: str = COLORS["text_muted"],
-        size: int = 8,
-        parent: Optional[QWidget] = None,
-    ) -> None:
+    def __init__(self, color: str = COLORS["text_muted"], size: int = 8, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._color = QColor(color)
         self._dot_size = size
@@ -338,12 +302,7 @@ class StatusDot(QWidget):
         cx = self.width() / 2.0
         cy = self.height() / 2.0
         r = self._dot_size / 2.0
-
-        alpha = 255
-        if self._pulse:
-            # 三角波透明度 100..255
-            step = abs(self._pulse_phase - 10)
-            alpha = int(105 + step * 15)
+        alpha = int(105 + abs(self._pulse_phase - 10) * 15) if self._pulse else 255
 
         glow = QColor(self._color)
         glow.setAlpha(int(alpha * 0.28))
@@ -358,14 +317,9 @@ class StatusDot(QWidget):
 
 
 class ToggleSwitch(QAbstractButton):
-    """Win11 / G-Helper 风格紧凑胶囊滑动开关。"""
+    """紧凑胶囊滑动开关。"""
 
-    def __init__(
-        self,
-        checked: bool = False,
-        accent_key: str = DEFAULT_ACCENT,
-        parent: Optional[QWidget] = None,
-    ) -> None:
+    def __init__(self, checked: bool = False, accent_key: str = DEFAULT_ACCENT, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setCheckable(True)
         self.setChecked(checked)
@@ -388,19 +342,15 @@ class ToggleSwitch(QAbstractButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         radius = rect.height() / 2.0
-
         acc = get_accent(self._accent_key)
         enabled = self.isEnabled()
         checked = self.isChecked()
 
         if not enabled:
-            track_bg = QColor("#F3EEF5")
-            track_border = QColor("#E4DBE7")
-            knob_color = QColor("#CFC6D6")
+            track_bg, track_border, knob_color = QColor("#F3EEF5"), QColor("#E4DBE7"), QColor("#CFC6D6")
         elif checked:
             track_bg = QColor(acc.hover if self.underMouse() else acc.primary)
-            track_border = track_bg
-            knob_color = QColor(acc.on_accent)
+            track_border, knob_color = track_bg, QColor(acc.on_accent)
         else:
             track_bg = QColor("#E2D6E6" if self.underMouse() else "#EAE0EC")
             track_border = QColor("#CFC0D4" if self.underMouse() else "#D9CCDD")
@@ -419,15 +369,9 @@ class ToggleSwitch(QAbstractButton):
 
 
 class AccentCheckBox(QAbstractButton):
-    """G-Helper 风格高 DPI 自绘复选框（选中态绘制清晰抗锯齿对勾，支持 4 色强调色切换）。"""
+    """高 DPI 自绘复选框。"""
 
-    def __init__(
-        self,
-        text: str = "",
-        checked: bool = False,
-        accent_key: str = DEFAULT_ACCENT,
-        parent: Optional[QWidget] = None,
-    ) -> None:
+    def __init__(self, text: str = "", checked: bool = False, accent_key: str = DEFAULT_ACCENT, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setText(text)
         self.setCheckable(True)
@@ -459,26 +403,19 @@ class AccentCheckBox(QAbstractButton):
     def sizeHint(self) -> QSize:
         fm = QFontMetrics(self.font())
         text_w = fm.horizontalAdvance(self.text()) if self.text() else 0
-        w = 16 + (6 + text_w if text_w else 0) + 2
-        h = max(20, fm.height() + 4)
-        return QSize(w, h)
+        return QSize(16 + (6 + text_w if text_w else 0) + 2, max(20, fm.height() + 4))
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
         acc = get_accent(self._accent_key)
-        enabled = self.isEnabled()
-        checked = self.isChecked()
-        hovered = self.underMouse()
-
+        enabled, checked, hovered = self.isEnabled(), self.isChecked(), self.underMouse()
         box_size = 15.0
         box_y = (self.height() - box_size) / 2.0
         box_rect = QRectF(0.5, box_y, box_size, box_size)
 
         if not enabled:
-            bg = QColor(COLORS["bg_disabled"])
-            border = QColor("#E6DDE9")
+            bg, border = QColor(COLORS["bg_disabled"]), QColor("#E6DDE9")
         elif checked:
             bg = QColor(acc.hover if hovered else acc.primary)
             border = bg
@@ -492,14 +429,7 @@ class AccentCheckBox(QAbstractButton):
 
         if checked:
             check_color = QColor("#D6CDE0") if not enabled else QColor(acc.on_accent)
-            pen = QPen(
-                check_color,
-                1.9,
-                Qt.PenStyle.SolidLine,
-                Qt.PenCapStyle.RoundCap,
-                Qt.PenJoinStyle.RoundJoin,
-            )
-            painter.setPen(pen)
+            painter.setPen(QPen(check_color, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             x0, y0 = box_rect.x(), box_rect.y()
             path = QPainterPath()
@@ -520,7 +450,7 @@ class AccentCheckBox(QAbstractButton):
 
 
 class PillButton(QPushButton):
-    """G-Helper 风格胶囊按钮：支持左侧状态小圆点、自动省略号与 tooltip 补全。"""
+    """胶囊按钮：支持左侧状态点、自动省略号与 tooltip 补全。"""
 
     def __init__(
         self,
@@ -544,13 +474,11 @@ class PillButton(QPushButton):
         self._elide_enabled = True
 
     def set_full_text(self, text: str, tooltip: Optional[str] = None) -> None:
-        """设置完整文字，宽度不足时自动省略号并在 tooltip 展示全文。"""
         self._full_text = text
         self._custom_tooltip = tooltip
         self._apply_elided_text()
 
     def set_dot_color(self, color: Optional[str]) -> None:
-        """在按钮左侧显示/隐藏小状态点（如 USB/OPT 锁定绿点）。"""
         self._dot_color = QColor(color) if color else None
         self._apply_elided_text()
         self.update()
@@ -592,14 +520,11 @@ class PillButton(QPushButton):
             if not self.isEnabled():
                 color.setAlpha(90)
             painter.setBrush(color)
-            r = 3.0
-            cx = 10.5
-            cy = self.height() / 2.0
-            painter.drawEllipse(QPointF(cx, cy), r, r)
+            painter.drawEllipse(QPointF(10.5, self.height() / 2.0), 3.0, 3.0)
 
 
 class SegmentedControl(QFrame):
-    """紧凑分段胶囊选择器（用于增益、PEQ路由、亮度、Extra 标签栏等）。"""
+    """紧凑分段胶囊选择器。"""
 
     selection_changed = Signal(object)
 
@@ -617,7 +542,6 @@ class SegmentedControl(QFrame):
         self._compact = compact
         self._buttons: List[Tuple[Any, QPushButton]] = []
         self._current_value: Any = None
-        self._dots: dict[Any, Optional[str]] = {}
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(3, 3, 3, 3)
@@ -632,11 +556,12 @@ class SegmentedControl(QFrame):
             refresh_widget_style(btn)
 
     def set_options(self, options: Iterable[Tuple[Any, str]]) -> None:
-        """重新构建选项列表。"""
         while self._layout.count():
             item = self._layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self._buttons.clear()
 
@@ -665,23 +590,10 @@ class SegmentedControl(QFrame):
         if emit:
             self.selection_changed.emit(value)
 
-    def set_item_text(self, value: Any, text: str, tooltip: Optional[str] = None) -> None:
-        for val, btn in self._buttons:
-            if val == value and isinstance(btn, _SegmentItemButton):
-                btn.set_full_text(text, tooltip)
-                break
-
     def set_item_tooltip(self, value: Any, tooltip: str) -> None:
         for val, btn in self._buttons:
             if val == value:
                 btn.setToolTip(tooltip)
-                break
-
-    def set_item_dot(self, value: Any, color: Optional[str]) -> None:
-        self._dots[value] = color
-        for val, btn in self._buttons:
-            if val == value and isinstance(btn, _SegmentItemButton):
-                btn.set_dot_color(color)
                 break
 
     def set_item_enabled(self, value: Any, enabled: bool) -> None:
@@ -692,36 +604,27 @@ class SegmentedControl(QFrame):
 
     def _on_item_clicked(self, value: Any) -> None:
         if value == self._current_value:
-            # 保持当前选中态不被点灭
             self.set_value(value, emit=False)
             return
         self.set_value(value, emit=True)
 
 
 class _SegmentItemButton(QPushButton):
-    """SegmentedControl 内部子项按钮，支持文字自动省略与可选状态小圆点。"""
-
     def __init__(self, text: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(text, parent)
         self._full_text = text
         self._custom_tooltip: Optional[str] = None
-        self._dot_color: Optional[QColor] = None
 
     def set_full_text(self, text: str, tooltip: Optional[str] = None) -> None:
         self._full_text = text
         self._custom_tooltip = tooltip
         self._update_elide()
 
-    def set_dot_color(self, color: Optional[str]) -> None:
-        self._dot_color = QColor(color) if color else None
-        self._update_elide()
-        self.update()
-
     def _update_elide(self) -> None:
-        avail = max(20, self.width() - (20 if self._dot_color else 10))
+        avail = max(20, self.width() - 10)
         fm = QFontMetrics(self.font())
         elided = fm.elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
-        super().setText(("  " + elided) if self._dot_color else elided)
+        super().setText(elided)
         if self._custom_tooltip:
             self.setToolTip(self._custom_tooltip)
         elif elided != self._full_text:
@@ -731,27 +634,9 @@ class _SegmentItemButton(QPushButton):
         super().resizeEvent(event)
         self._update_elide()
 
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        if self._dot_color is not None:
-            painter = QPainter(self)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(Qt.PenStyle.NoPen)
-            color = QColor(self._dot_color)
-            if not self.isEnabled():
-                color.setAlpha(90)
-            painter.setBrush(color)
-            painter.drawEllipse(QPointF(9.0, self.height() / 2.0), 2.8, 2.8)
-
 
 class AccentSlider(QWidget):
-    """高颜值自绘水平滑块（支持点按定位、滚轮微调、居中双极平衡模式与静音暗淡态）。
-
-    信号：
-    - `user_value_changed(int)`：仅用户拖动/点按/滚轮/按键修改时触发（不会由 set_value_silently 误触发）
-    - `valueChanged(int)`：与 QSlider 兼容，值变更时触发
-    - `dragging_changed(bool)`：按下/释放拖拽状态通知
-    """
+    """自绘水平滑块（支持点按定位、滚轮微调、居中双极平衡与静音暗淡态）。"""
 
     user_value_changed = Signal(int)
     valueChanged = Signal(int)
@@ -805,10 +690,6 @@ class AccentSlider(QWidget):
         self._value = self._clamp(self._value)
         self.update()
 
-    def setSingleStep(self, step: int) -> None:
-        self._single_step = max(1, step)
-        self._wheel_step = max(1, step)
-
     def set_accent(self, accent_key: str) -> None:
         self._accent_key = get_accent(accent_key).key
         self.update()
@@ -818,15 +699,7 @@ class AccentSlider(QWidget):
             self._muted_style = muted
             self.update()
 
-    def setValue(self, value: int) -> None:
-        clamped = self._clamp(value)
-        if clamped != self._value:
-            self._value = clamped
-            self.valueChanged.emit(clamped)
-            self.update()
-
     def set_value_silently(self, value: int) -> None:
-        """从设备状态回填数值（不触发 user_value_changed，也不会打断拖拽）。"""
         if self._dragging:
             return
         clamped = self._clamp(value)
@@ -840,16 +713,14 @@ class AccentSlider(QWidget):
     def _track_rect(self) -> QRectF:
         pad = 8.0
         track_h = 4.5
-        y = (self.height() - track_h) / 2.0
-        return QRectF(pad, y, max(1.0, self.width() - pad * 2.0), track_h)
+        return QRectF(pad, (self.height() - track_h) / 2.0, max(1.0, self.width() - pad * 2.0), track_h)
 
     def _value_to_x(self, val: int) -> float:
         tr = self._track_rect()
         span = self._max - self._min
         if span <= 0:
             return tr.left()
-        ratio = (val - self._min) / float(span)
-        return tr.left() + ratio * tr.width()
+        return tr.left() + ((val - self._min) / float(span)) * tr.width()
 
     def _x_to_value(self, x: float) -> int:
         tr = self._track_rect()
@@ -911,8 +782,7 @@ class AccentSlider(QWidget):
         if delta == 0:
             event.ignore()
             return
-        step = self._wheel_step if delta > 0 else -self._wheel_step
-        self._apply_user_value(self._value + step)
+        self._apply_user_value(self._value + (self._wheel_step if delta > 0 else -self._wheel_step))
         event.accept()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -942,23 +812,18 @@ class AccentSlider(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         tr = self._track_rect()
         radius = tr.height() / 2.0
-
         enabled = self.isEnabled()
         acc = get_accent(self._accent_key)
 
-        # 轨道底色（白底浅粉灰槽）
-        track_bg = QColor("#F1EAF3" if not enabled else "#EAE0EC")
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(track_bg)
+        painter.setBrush(QColor("#F1EAF3" if not enabled else "#EAE0EC"))
         painter.drawRoundedRect(tr, radius, radius)
 
-        # 居中平衡中线刻度
         if self._center_zero and self._min < 0 < self._max:
             zero_x = self._value_to_x(0)
             painter.setPen(QPen(QColor("#C7B7CE"), 1.2))
             painter.drawLine(QPointF(zero_x, tr.top() - 3.0), QPointF(zero_x, tr.bottom() + 3.0))
 
-        # 激活填充条
         if not enabled:
             fill_color = QColor("#D5C9DA")
         elif self._muted_style:
@@ -969,8 +834,7 @@ class AccentSlider(QWidget):
         knob_x = self._value_to_x(self._value)
         if self._center_zero and self._min < 0 < self._max:
             zero_x = self._value_to_x(0)
-            left = min(zero_x, knob_x)
-            width = abs(knob_x - zero_x)
+            left, width = min(zero_x, knob_x), abs(knob_x - zero_x)
             if width > 0.5:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(fill_color)
@@ -982,19 +846,15 @@ class AccentSlider(QWidget):
                 painter.setBrush(fill_color)
                 painter.drawRoundedRect(QRectF(tr.left(), tr.top(), width, tr.height()), radius, radius)
 
-        # 滑块圆点 Thumb（纯白圆钮 + 粉色精致外描边 + 粉芯，在白底上极富立体感）
         cy = tr.center().y()
-        outer_r = 7.0 if (self._hovered or self._dragging) and enabled else 6.2
-        inner_r = 3.0 if enabled else 2.2
-
         if enabled:
+            outer_r = 7.0 if (self._hovered or self._dragging) else 6.2
             painter.setPen(QPen(fill_color, 1.5))
             painter.setBrush(QColor("#FFFFFF"))
             painter.drawEllipse(QPointF(knob_x, cy), outer_r, outer_r)
-
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(fill_color)
-            painter.drawEllipse(QPointF(knob_x, cy), inner_r, inner_r)
+            painter.drawEllipse(QPointF(knob_x, cy), 3.0, 3.0)
         else:
             painter.setPen(QPen(QColor("#D5C9DA"), 1.1))
             painter.setBrush(QColor("#FAF8FB"))
@@ -1002,7 +862,7 @@ class AccentSlider(QWidget):
 
 
 class MiniVuMeter(QWidget):
-    """极薄精致的 3 通道（L / R / MIC）实时 VU 电平条（支持平滑衰减、峰值保持、削波红点与折叠）。"""
+    """2/3 通道实时 VU 电平条（L / R / 可选 MIC）。"""
 
     collapse_toggled = Signal(bool)
     mute_display_toggled = Signal(bool)
@@ -1025,7 +885,7 @@ class MiniVuMeter(QWidget):
         self.setToolTip("实时 VU 电平表（右键可静音或折叠）")
 
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(25)  # ~40fps 极轻 CPU 占用
+        self._anim_timer.setInterval(25)
         self._anim_timer.timeout.connect(self._step_animation)
 
     def set_collapsed(self, collapsed: bool) -> None:
@@ -1041,18 +901,12 @@ class MiniVuMeter(QWidget):
         self._accent_key = get_accent(accent_key).key
         self.update()
 
-    def is_collapsed(self) -> bool:
-        return self._collapsed
-
     def set_display_muted(self, muted: bool) -> None:
         self._display_muted = muted
         if muted:
             self._targets = [0.0, 0.0, 0.0]
             self._clips = [False, False, False]
         self.update()
-
-    def is_display_muted(self) -> bool:
-        return self._display_muted
 
     def set_active(self, active: bool) -> None:
         self._active = active
@@ -1080,19 +934,12 @@ class MiniVuMeter(QWidget):
         mic_clip: bool = False,
         mic_visible: Optional[bool] = None,
     ) -> None:
-        """更新目标电平（0.0 ~ 1.0）。"""
         if mic_visible is not None and mic_visible != self._mic_visible:
             self._mic_visible = mic_visible
             self._update_height()
-
         if self._display_muted or self._collapsed:
             return
-
-        vals = [
-            max(0.0, min(1.0, float(left))),
-            max(0.0, min(1.0, float(right))),
-            max(0.0, min(1.0, float(mic))),
-        ]
+        vals = [max(0.0, min(1.0, float(left))), max(0.0, min(1.0, float(right))), max(0.0, min(1.0, float(mic)))]
         clips = [bool(left_clip), bool(right_clip), bool(mic_clip)]
         for i in range(3):
             self._targets[i] = vals[i]
@@ -1102,7 +949,6 @@ class MiniVuMeter(QWidget):
                 self._peaks[i] = vals[i]
                 self._peak_hold[i] = 18
             self._clips[i] = clips[i]
-
         self._active = True
         if not self._anim_timer.isActive():
             self._anim_timer.start()
@@ -1130,12 +976,10 @@ class MiniVuMeter(QWidget):
             tgt = 0.0 if (self._display_muted or not self._active) else self._targets[i]
             cur = self._levels[i]
             if cur > tgt:
-                cur = max(tgt, cur - max(0.025, (cur - tgt) * 0.22))
-                self._levels[i] = cur
+                self._levels[i] = max(tgt, cur - max(0.025, (cur - tgt) * 0.22))
                 moving = True
             elif cur < tgt:
-                cur = min(tgt, cur + (tgt - cur) * 0.55)
-                self._levels[i] = cur
+                self._levels[i] = min(tgt, cur + (tgt - cur) * 0.55)
                 moving = True
 
             if self._peak_hold[i] > 0:
@@ -1154,8 +998,6 @@ class MiniVuMeter(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        # 背景小条底板（洁净浅粉灰底板）
         bg_rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         painter.setPen(QPen(QColor(COLORS["border_card"]), 1.0))
         painter.setBrush(QColor("#FFFFFF"))
@@ -1165,37 +1007,22 @@ class MiniVuMeter(QWidget):
         if self._mic_visible:
             channels.append(("M", 2))
 
-        font = get_mono_font(8, bold=True)
-        painter.setFont(font)
-
-        left_pad = 8.0
-        label_w = 14.0
-        clip_w = 10.0
-        right_pad = 8.0
+        painter.setFont(get_mono_font(8, bold=True))
+        left_pad, label_w, clip_w, right_pad = 8.0, 14.0, 10.0, 8.0
         bar_x = left_pad + label_w + 4.0
         bar_w = max(20.0, self.width() - bar_x - clip_w - right_pad)
-        bar_h = 5.0
-
-        y_start = 6.0
-        row_step = 11.0
+        bar_h, y_start, row_step = 5.0, 6.0, 11.0
 
         for row_idx, (label, ch_idx) in enumerate(channels):
             cy = y_start + row_idx * row_step + bar_h / 2.0
-            # 通道标签
             painter.setPen(QColor(COLORS["text_secondary"] if not self._display_muted else COLORS["text_disabled"]))
-            painter.drawText(
-                QRectF(left_pad, cy - 5.5, label_w, 11.0),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                label,
-            )
+            painter.drawText(QRectF(left_pad, cy - 5.5, label_w, 11.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
 
-            # 轨道槽（柔粉灰）
             track = QRectF(bar_x, cy - bar_h / 2.0, bar_w, bar_h)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#EFE6F1"))
             painter.drawRoundedRect(track, 2.5, 2.5)
 
-            # 电平渐变条（白底高可读粉/翠/琥珀/玫红分段渐变）
             lvl = 0.0 if self._display_muted else self._levels[ch_idx]
             if lvl > 0.004:
                 fill_w = max(3.0, bar_w * lvl)
@@ -1207,15 +1034,12 @@ class MiniVuMeter(QWidget):
                 painter.setBrush(QBrush(grad))
                 painter.drawRoundedRect(QRectF(bar_x, track.top(), fill_w, bar_h), 2.5, 2.5)
 
-            # 峰值保持线（当前强调色 / 过载玫红，白底极清晰）
             peak = 0.0 if self._display_muted else self._peaks[ch_idx]
             if peak > 0.02:
                 px = bar_x + bar_w * peak
-                peak_col = QColor("#E11D48" if peak > 0.9 else get_accent(self._accent_key).primary)
-                painter.setBrush(peak_col)
+                painter.setBrush(QColor("#E11D48" if peak > 0.9 else get_accent(self._accent_key).primary))
                 painter.drawRect(QRectF(px - 1.0, track.top(), 2.0, bar_h))
 
-            # 右侧削波指示灯
             clip_cx = self.width() - right_pad - 2.5
             clip_on = (not self._display_muted) and self._clips[ch_idx]
             painter.setBrush(QColor("#E11D48" if clip_on else "#E2D6E6"))
@@ -1223,16 +1047,9 @@ class MiniVuMeter(QWidget):
 
 
 class SettingRow(QWidget):
-    """通用单行设置项（左侧主/副标题 + 右侧控件，适合 Extra 面板快速排布）。"""
+    """单行设置项。"""
 
-    def __init__(
-        self,
-        label: str,
-        control: QWidget,
-        *,
-        subtitle: str = "",
-        parent: Optional[QWidget] = None,
-    ) -> None:
+    def __init__(self, label: str, control: QWidget, *, subtitle: str = "", parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 2, 0, 2)
@@ -1258,8 +1075,6 @@ class SettingRow(QWidget):
 
 
 class _AccentDotButton(QAbstractButton):
-    """单个强调色圆点按钮。"""
-
     def __init__(self, key: str, color: str, name: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.accent_key = key
@@ -1272,9 +1087,7 @@ class _AccentDotButton(QAbstractButton):
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        cx = self.width() / 2.0
-        cy = self.height() / 2.0
-
+        cx, cy = self.width() / 2.0, self.height() / 2.0
         if self.isChecked():
             painter.setPen(QPen(self._color.darker(110), 1.6))
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1283,34 +1096,27 @@ class _AccentDotButton(QAbstractButton):
             painter.setPen(QPen(QColor("#C6B3CC"), 1.2))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QPointF(cx, cy), 7.2, 7.2)
-
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self._color)
         painter.drawEllipse(QPointF(cx, cy), 4.8, 4.8)
 
 
 class AccentPicker(QWidget):
-    """G-Helper 风格 4 色主题强调色圆点选择器。"""
+    """4 色主题强调色圆点选择器。"""
 
     accent_selected = Signal(str)
 
-    def __init__(
-        self,
-        current_accent: str = DEFAULT_ACCENT,
-        parent: Optional[QWidget] = None,
-    ) -> None:
+    def __init__(self, current_accent: str = DEFAULT_ACCENT, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
-
         self._dots: List[_AccentDotButton] = []
         for key, preset in ACCENTS.items():
             dot = _AccentDotButton(key, preset.primary, preset.name, self)
             dot.clicked.connect(lambda _c=False, k=key: self._on_pick(k))
             layout.addWidget(dot)
             self._dots.append(dot)
-
         self.set_accent(current_accent)
 
     def set_accent(self, accent_key: str) -> None:
@@ -1326,16 +1132,8 @@ class AccentPicker(QWidget):
         self.accent_selected.emit(key)
 
 
-def make_vector_icon(
-    name: str,
-    color: str = COLORS["text_primary"],
-    size: int = 16,
-) -> "QIcon":
-    """使用 QPainter 绘制高 DPI 清晰极简矢量单色图标，零外部图片资源依赖。
-
-    支持名称：pin, pin_filled, power, close, speaker, speaker_mute,
-    mic, mic_mute, save, settings, link, refresh, headphones, lineout, optical, vu.
-    """
+def make_vector_icon(name: str, color: str = COLORS["text_primary"], size: int = 16):
+    """绘制高 DPI 清晰极简矢量单色图标，零外部图片资源依赖。"""
     from PySide6.QtGui import QIcon, QPixmap
 
     icon = QIcon()
@@ -1348,13 +1146,9 @@ def make_vector_icon(
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         col = QColor(color)
-        pen = QPen(col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
+        p.setPen(QPen(col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
-
-        s = float(size)
-        # 归一化 16x16 坐标系
-        p.scale(s / 16.0, s / 16.0)
+        p.scale(float(size) / 16.0, float(size) / 16.0)
 
         if name in ("pin", "pin_filled"):
             if name == "pin_filled":
@@ -1450,7 +1244,7 @@ def make_vector_icon(
 
 
 class ConfirmDialog(FramelessCardWindow):
-    """G-Helper 风格暗黑模态确认对话框（无刺眼白标题栏）。"""
+    """模态确认对话框。"""
 
     def __init__(
         self,
@@ -1572,3 +1366,31 @@ class ConfirmDialog(FramelessCardWindow):
         dlg.deleteLater()
         return result
 
+
+class StyledComboBox(QComboBox):
+    """带高 DPI 矢量下拉箭头的统一风格下拉选择器（兼容 macOS 与 Windows）。"""
+
+    def __init__(self, accent_key: str = DEFAULT_ACCENT, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._accent_key = accent_key
+        self.setStyleSheet("QComboBox::down-arrow { width: 0px; height: 0px; border: none; image: none; }")
+
+    def set_accent(self, accent_key: str) -> None:
+        self._accent_key = get_accent(accent_key).key
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # type: ignore[override]
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if not self.isEnabled():
+            color = QColor(COLORS["text_disabled"])
+        elif self.underMouse() or self.view().isVisible():
+            color = QColor(get_accent(self._accent_key).primary)
+        else:
+            color = QColor(COLORS["text_secondary"])
+        p.setPen(QPen(color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        cx, cy = self.width() - 13.0, self.height() / 2.0
+        p.drawLine(QPointF(cx - 3.6, cy - 1.6), QPointF(cx, cy + 2.0))
+        p.drawLine(QPointF(cx, cy + 2.0), QPointF(cx + 3.6, cy - 1.6))
+        p.end()
